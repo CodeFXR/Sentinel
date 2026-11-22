@@ -197,36 +197,40 @@ class TestCliSanitization(unittest.TestCase):
             )
             self.assertFalse(success)
             self.assertIn("must not contain newline characters", msg)
-            # Verify no launcher or alias was created
-            launcher = os.path.join(tmp_home, ".local", "bin", "sentinel-cac-manager")
+            # Verify no launcher or legacy alias was created
+            launcher = os.path.join(tmp_home, ".local", "bin", "sentinel")
             self.assertFalse(os.path.exists(launcher))
-            alias = os.path.join(tmp_home, ".local", "bin", "sentinel")
-            self.assertFalse(os.path.exists(alias))
+            legacy_launcher = os.path.join(tmp_home, ".local", "bin", "sentinel-cac-manager")
+            self.assertFalse(os.path.exists(legacy_launcher))
 
     def test_desktop_integration_isolated_home(self):
         import tempfile
         import os
         from core.system_fix import install_desktop_integration, uninstall_desktop_integration, SCRIPT_DIR
         with tempfile.TemporaryDirectory() as tmp_home:
-            # Pre-create a dummy third-party file named "sentinel" to test non-clobbering
             bin_dir = os.path.join(tmp_home, ".local", "bin")
+            desktop_dir = os.path.join(tmp_home, "Desktop")
             os.makedirs(bin_dir, exist_ok=True)
-            custom_sentinel = os.path.join(bin_dir, "sentinel")
-            with open(custom_sentinel, "w") as f:
-                f.write("#!/bin/sh\necho hashicorp")
+            os.makedirs(desktop_dir, exist_ok=True)
+
+            # Seed legacy files to confirm install cleans them up
+            legacy_launcher = os.path.join(bin_dir, "sentinel-cac-manager")
+            legacy_desktop = os.path.join(desktop_dir, "sentinel_cac_manager.desktop")
+            with open(legacy_launcher, "w") as f:
+                f.write("#!/bin/sh\necho legacy")
+            with open(legacy_desktop, "w") as f:
+                f.write("[Desktop Entry]\nName=Sentinel CAC Manager\n")
 
             success, msg = install_desktop_integration(
                 project_dir=SCRIPT_DIR,
                 home_dir=tmp_home,
             )
             self.assertTrue(success)
-            launcher = os.path.join(tmp_home, ".local", "bin", "sentinel-cac-manager")
+            launcher = os.path.join(bin_dir, "sentinel")
             self.assertTrue(os.path.isfile(launcher))
-
-            # Must NOT overwrite existing regular file sentinel
-            self.assertFalse(os.path.islink(custom_sentinel))
-            with open(custom_sentinel, "r") as f:
-                self.assertEqual(f.read(), "#!/bin/sh\necho hashicorp")
+            self.assertFalse(os.path.exists(legacy_launcher))
+            self.assertFalse(os.path.exists(legacy_desktop))
+            self.assertTrue(os.path.isfile(os.path.join(desktop_dir, "sentinel.desktop")))
 
             # Check desktop entry content for App ID com.codefxr.sentinel
             desktop = os.path.join(tmp_home, ".local", "share", "applications", "sentinel.desktop")
@@ -236,11 +240,22 @@ class TestCliSanitization(unittest.TestCase):
                 self.assertIn("StartupWMClass=com.codefxr.sentinel", content)
                 self.assertNotIn("mil.dod.sentinel", content)
 
-            # Test uninstaller
+            # Test uninstaller removes sentinel artifacts
             un_ok, un_msg = uninstall_desktop_integration(home_dir=tmp_home)
             self.assertTrue(un_ok)
             self.assertFalse(os.path.exists(launcher))
             self.assertFalse(os.path.exists(desktop))
+            self.assertFalse(os.path.exists(os.path.join(desktop_dir, "sentinel.desktop")))
+
+            # Must NOT overwrite an existing non-symlink third-party regular file named "sentinel"
+            custom_sentinel = os.path.join(bin_dir, "sentinel")
+            with open(custom_sentinel, "w") as f:
+                f.write("#!/bin/sh\necho hashicorp")
+            success2, _ = install_desktop_integration(project_dir=SCRIPT_DIR, home_dir=tmp_home)
+            self.assertTrue(success2)
+            self.assertFalse(os.path.islink(custom_sentinel))
+            with open(custom_sentinel, "r") as f:
+                self.assertEqual(f.read(), "#!/bin/sh\necho hashicorp")
 
     def test_cmd_export_certs(self):
         import tempfile

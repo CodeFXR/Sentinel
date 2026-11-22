@@ -25,7 +25,7 @@ EXPECTED_ARCHIVE_SHA256="${SENTINEL_ARCHIVE_SHA256:-cd788e44603bd669468f5c82d334
 IS_LOCAL=0
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [[ ( -f "${SCRIPT_DIR}/sentinel.py" || -f "${SCRIPT_DIR}/sentinel_cac_manager.py" ) && -d "${SCRIPT_DIR}/core" ]]; then
+    if [[ -f "${SCRIPT_DIR}/sentinel.py" && -d "${SCRIPT_DIR}/core" ]]; then
         IS_LOCAL=1
     fi
 fi
@@ -385,9 +385,6 @@ BIN_DIR="${TARGET_HOME}/.local/bin"
 APP_DIR="${TARGET_HOME}/.local/share/applications"
 ICON_DIR="${TARGET_HOME}/.local/share/icons/hicolor/256x256/apps"
 ICON_SRC="${SCRIPT_DIR}/sentinel.png"
-if [ ! -f "${ICON_SRC}" ]; then
-    ICON_SRC="${SCRIPT_DIR}/sentinel_cac_manager.png"
-fi
 
 if [[ "${SCRIPT_DIR}" =~ [$'\r\n'] ]] || [[ "${TARGET_HOME}" =~ [$'\r\n'] ]] || [[ "${ICON_DIR}" =~ [$'\r\n'] ]] || [[ "${BIN_DIR}" =~ [$'\r\n'] ]]; then
     echo "[-] Error: installation directory path contains carriage return or newline characters." >&2
@@ -399,28 +396,21 @@ mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_DIR}"
 # 10. Copy high-res icon to user icon theme
 if [ -f "${ICON_SRC}" ]; then
     cp -f "${ICON_SRC}" "${ICON_DIR}/sentinel.png"
-    cp -f "${ICON_SRC}" "${ICON_DIR}/sentinel_cac_manager.png" 2>/dev/null || true
+    rm -f "${ICON_DIR}/sentinel_cac_manager.png"
     echo "[+] Installed app icon to ${ICON_DIR}/sentinel.png"
 fi
 
-# 11. Create launcher wrappers in ~/.local/bin
+# 11. Create launcher wrapper in ~/.local/bin
 SCRIPT_ENTRY="${SCRIPT_DIR}/sentinel.py"
-if [ ! -f "${SCRIPT_ENTRY}" ]; then
-    SCRIPT_ENTRY="${SCRIPT_DIR}/sentinel_cac_manager.py"
-fi
 
 printf '#!/usr/bin/env bash\nexec python3 %q "$@"\n' "${SCRIPT_ENTRY}" > "${BIN_DIR}/sentinel"
 chmod +x "${BIN_DIR}/sentinel"
 
-# Maintain symlink for backwards compatibility
-ln -sf "${BIN_DIR}/sentinel" "${BIN_DIR}/sentinel-cac-manager"
+# Clean legacy developer and old-name symlinks
+rm -f "${BIN_DIR}/sentinel-v2" "${BIN_DIR}/sentinel2" "${BIN_DIR}/sentinel-cac-manager"
 
-# Clean legacy developer symlinks
-rm -f "${BIN_DIR}/sentinel-v2" "${BIN_DIR}/sentinel2"
-
-echo "[+] Created executable commands:"
+echo "[+] Created executable command:"
 echo "    - ${BIN_DIR}/sentinel"
-echo "    - ${BIN_DIR}/sentinel-cac-manager (compatibility link)"
 
 # 12. Install desktop launcher (FreeDesktop argument escaping applied)
 
@@ -475,7 +465,7 @@ fi
 
 # Ensure user ownership if run under sudo
 if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-    chown "${SUDO_USER}:" "${BIN_DIR}/sentinel" "${BIN_DIR}/sentinel-cac-manager" "${APP_DIR}/sentinel.desktop" 2>/dev/null || true
+    chown "${SUDO_USER}:" "${BIN_DIR}/sentinel" "${APP_DIR}/sentinel.desktop" 2>/dev/null || true
     if [ -f "${ICON_DIR}/sentinel.png" ]; then
         chown "${SUDO_USER}:" "${ICON_DIR}/sentinel.png" 2>/dev/null || true
     fi

@@ -28,8 +28,6 @@ from core.system_fix import (
 
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(SCRIPT_DIR, "sentinel.png")
-if not os.path.isfile(ICON_PATH):
-    ICON_PATH = os.path.join(SCRIPT_DIR, "sentinel_cac_manager.png")
 CSS_PATH = os.path.join(SCRIPT_DIR, "ui", "style.css")
 
 
@@ -123,7 +121,7 @@ class InstallerWindow(Adw.Window):
         hero_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         hero_text.set_hexpand(True)
 
-        w_title = Gtk.Label(label="Welcome to Sentinel CAC Setup")
+        w_title = Gtk.Label(label="Welcome to Sentinel Setup")
         w_title.add_css_class("hero-title")
         w_title.set_xalign(0)
         hero_text.append(w_title)
@@ -724,8 +722,6 @@ class InstallerWindow(Adw.Window):
         if launch_now:
             # Spawn sentinel main app in background
             app_script = os.path.join(SCRIPT_DIR, "sentinel.py")
-            if not os.path.isfile(app_script):
-                app_script = os.path.join(SCRIPT_DIR, "sentinel_cac_manager.py")
             subprocess.Popen([sys.executable, app_script, "--gui"])
 
 

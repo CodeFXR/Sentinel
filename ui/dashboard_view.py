@@ -14,8 +14,6 @@ from core.smartcard import SmartCardStatus
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(SCRIPT_DIR, "sentinel.png")
 if not os.path.isfile(ICON_PATH):
-    ICON_PATH = os.path.join(SCRIPT_DIR, "sentinel_cac_manager.png")
-if not os.path.isfile(ICON_PATH):
     ICON_PATH = os.path.join(SCRIPT_DIR, "sentinel_icon_v2.png")
 
 

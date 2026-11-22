@@ -176,8 +176,6 @@ def send_desktop_notification(
 
     repo_root = Path(__file__).resolve().parent.parent
     icon_candidate = str(repo_root / "sentinel.png")
-    if not os.path.isfile(icon_candidate):
-        icon_candidate = str(repo_root / "sentinel_cac_manager.png")
     app_icon = icon or (icon_candidate if os.path.isfile(icon_candidate) else "dialog-password-symbolic")
 
     try:

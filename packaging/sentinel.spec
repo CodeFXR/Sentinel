@@ -46,7 +46,7 @@ mkdir -p %{buildroot}%{_datadir}/polkit-1/actions
 mkdir -p %{buildroot}%{_prefix}/lib/sentinel
 
 # Application files
-cp -a cli.py main.py core ui %{buildroot}%{_prefix}/lib/sentinel/
+cp -a cli.py sentinel.py core ui %{buildroot}%{_prefix}/lib/sentinel/
 cp -a target/release/libsentinel_core.so %{buildroot}%{_prefix}/lib/sentinel/core/
 
 # Privileged helper
@@ -62,18 +62,12 @@ install -m 0644 polkit/com.codefxr.sentinel.policy %{buildroot}%{_datadir}/polki
 install -m 0644 sentinel.desktop %{buildroot}%{_datadir}/applications/
 install -m 0644 sentinel.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/
 
-# CLI wrappers
+# CLI wrapper
 cat << 'EOF' > %{buildroot}%{_bindir}/sentinel
 #!/bin/sh
 exec /usr/bin/python3 %{_prefix}/lib/sentinel/cli.py "$@"
 EOF
 chmod 0755 %{buildroot}%{_bindir}/sentinel
-
-cat << 'EOF' > %{buildroot}%{_bindir}/sentinel-cac-manager
-#!/bin/sh
-exec /usr/bin/python3 %{_prefix}/lib/sentinel/main.py "$@"
-EOF
-chmod 0755 %{buildroot}%{_bindir}/sentinel-cac-manager
 
 %post
 if [ $1 -eq 1 ]; then
@@ -95,7 +89,6 @@ fi
 %license LICENSE
 %doc README.md
 %{_bindir}/sentinel
-%{_bindir}/sentinel-cac-manager
 %{_libexecdir}/sentinel/
 %{_prefix}/lib/sentinel/
 %{_datadir}/sentinel/

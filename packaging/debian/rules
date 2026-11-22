@@ -15,7 +15,7 @@ override_dh_auto_install:
 	mkdir -p debian/sentinel/usr/share/icons/hicolor/256x256/apps
 	mkdir -p debian/sentinel/usr/share/polkit-1/actions
 
-	cp -a cli.py main.py core ui debian/sentinel/usr/lib/sentinel/
+	cp -a cli.py sentinel.py core ui debian/sentinel/usr/lib/sentinel/
 	cp -a target/release/libsentinel_core.so debian/sentinel/usr/lib/sentinel/core/
 
 	install -m 0755 core/privileged_helper.py debian/sentinel/usr/libexec/sentinel/privileged_helper.py
@@ -29,6 +29,3 @@ override_dh_auto_install:
 
 	printf '#!/bin/sh\nexec /usr/bin/python3 /usr/lib/sentinel/cli.py "$$@"\n' > debian/sentinel/usr/bin/sentinel
 	chmod 0755 debian/sentinel/usr/bin/sentinel
-
-	printf '#!/bin/sh\nexec /usr/bin/python3 /usr/lib/sentinel/main.py "$$@"\n' > debian/sentinel/usr/bin/sentinel-cac-manager
-	chmod 0755 debian/sentinel/usr/bin/sentinel-cac-manager

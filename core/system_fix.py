@@ -355,12 +355,8 @@ def install_desktop_integration(
     app_dir = os.path.join(home, ".local", "share", "applications")
     icon_dir = os.path.join(home, ".local", "share", "icons", "hicolor", "256x256", "apps")
     script_target = os.path.join(project_dir, "sentinel.py")
-    if not os.path.isfile(script_target):
-        script_target = os.path.join(project_dir, "sentinel_cac_manager.py")
     launcher_path = os.path.join(bin_dir, "sentinel")
-    compat_launcher_path = os.path.join(bin_dir, "sentinel-cac-manager")
     desktop_file = os.path.join(app_dir, "sentinel.desktop")
-    compat_desktop_file = os.path.join(app_dir, "sentinel_cac_manager.desktop")
 
     for p_name, p_val in (
         ("project_dir", project_dir),
@@ -393,22 +389,24 @@ def install_desktop_integration(
         os.makedirs(app_dir, exist_ok=True)
         os.makedirs(icon_dir, exist_ok=True)
 
-        for candidate_icon in ["sentinel.png", "sentinel_cac_manager.png", "sentinel_icon.png", "sentinel_icon_v2.png"]:
+        for candidate_icon in ["sentinel.png", "sentinel_icon.png", "sentinel_icon_v2.png"]:
             icon_src = os.path.join(project_dir, candidate_icon)
             if os.path.isfile(icon_src):
                 shutil.copy2(icon_src, os.path.join(icon_dir, "sentinel.png"))
-                shutil.copy2(icon_src, os.path.join(icon_dir, "sentinel_cac_manager.png"))
                 if log_fn:
                     log_fn(f"Installed application icon to {icon_dir}/sentinel.png")
                 break
 
+        legacy_icon = os.path.join(icon_dir, "sentinel_cac_manager.png")
+        if os.path.isfile(legacy_icon):
+            try:
+                os.remove(legacy_icon)
+            except OSError:
+                pass
+
         icon_path = os.path.join(icon_dir, "sentinel.png")
         if not os.path.isfile(icon_path):
-            icon_path = os.path.join(icon_dir, "sentinel_cac_manager.png")
-        if not os.path.isfile(icon_path):
             icon_path = os.path.join(project_dir, "sentinel.png")
-        if not os.path.isfile(icon_path):
-            icon_path = os.path.join(project_dir, "sentinel_cac_manager.png")
 
         def escape_desktop_value(val: str) -> str:
             return val.replace("\\", "\\\\")
@@ -441,19 +439,13 @@ StartupWMClass=com.codefxr.sentinel
         os.chmod(desktop_tmp, 0o644)
         os.replace(desktop_tmp, desktop_file)
 
-        # Compatibility copy for legacy desktop file name
-        with tempfile.NamedTemporaryFile(mode="w", dir=app_dir, delete=False, encoding="utf-8") as f_cdt:
-            compat_dt_tmp = f_cdt.name
-            f_cdt.write(desktop_content)
-        os.chmod(compat_dt_tmp, 0o644)
-        os.replace(compat_dt_tmp, compat_desktop_file)
-
-        legacy_desktop = os.path.join(app_dir, "sentinel_v2.desktop")
-        if os.path.isfile(legacy_desktop):
-            try:
-                os.remove(legacy_desktop)
-            except Exception:
-                pass
+        for legacy_dt_name in ("sentinel_cac_manager.desktop", "sentinel_v2.desktop"):
+            legacy_desktop = os.path.join(app_dir, legacy_dt_name)
+            if os.path.isfile(legacy_desktop) or os.path.islink(legacy_desktop):
+                try:
+                    os.remove(legacy_desktop)
+                except Exception:
+                    pass
 
         if shutil.which("update-desktop-database") and home_dir is None:
             subprocess.run(["update-desktop-database", app_dir], capture_output=True)
@@ -469,13 +461,7 @@ exec python3 {quoted_script} "$@"
             os.chmod(launcher_tmp, 0o755)
             os.replace(launcher_tmp, launcher_path)
 
-        with tempfile.NamedTemporaryFile(mode="w", dir=bin_dir, delete=False, encoding="utf-8") as f_cln:
-            compat_tmp = f_cln.name
-            f_cln.write(launcher_script)
-        os.chmod(compat_tmp, 0o755)
-        os.replace(compat_tmp, compat_launcher_path)
-
-        for old_alias in ["sentinel-v2", "sentinel2"]:
+        for old_alias in ["sentinel-v2", "sentinel2", "sentinel-cac-manager"]:
             old_p = os.path.join(bin_dir, old_alias)
             if os.path.islink(old_p) or os.path.isfile(old_p):
                 try:
@@ -489,15 +475,16 @@ exec python3 {quoted_script} "$@"
         desktop_dir = os.path.join(home, "Desktop")
         if os.path.isdir(desktop_dir):
             try:
-                user_desktop_file = os.path.join(desktop_dir, "sentinel_cac_manager.desktop")
+                user_desktop_file = os.path.join(desktop_dir, "sentinel.desktop")
                 with tempfile.NamedTemporaryFile(mode="w", dir=desktop_dir, delete=False, encoding="utf-8") as f_ud:
                     user_desktop_tmp = f_ud.name
                     f_ud.write(desktop_content)
                 os.chmod(user_desktop_tmp, 0o755)
                 os.replace(user_desktop_tmp, user_desktop_file)
-                legacy_user_desktop = os.path.join(desktop_dir, "sentinel_v2.desktop")
-                if os.path.isfile(legacy_user_desktop):
-                    os.remove(legacy_user_desktop)
+                for legacy_user_dt in ("sentinel_cac_manager.desktop", "sentinel_v2.desktop"):
+                    legacy_user_desktop = os.path.join(desktop_dir, legacy_user_dt)
+                    if os.path.isfile(legacy_user_desktop) or os.path.islink(legacy_user_desktop):
+                        os.remove(legacy_user_desktop)
                 if shutil.which("gio") and home_dir is None:
                     subprocess.run(
                         ["gio", "set", user_desktop_file, "metadata::trusted", "true"],
