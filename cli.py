@@ -343,23 +343,11 @@ def main():
     parser.add_argument("--scdaemon-fix", action="store_true", help="configure GnuPG scdaemon with disable-ccid to resolve reader lock conflict")
     parser.add_argument("--export-certs", nargs="?", const=".", metavar="DIR", help="export digital certificates from inserted CAC to directory (default: current dir)")
     parser.add_argument("--gui", action="store_true", help="launch graphical interface")
-    parser.add_argument("--installer", action="store_true", help="launch graphical setup wizard")
     parser.add_argument("--check-update", action="store_true", help="check GitHub Releases for a newer version")
     parser.add_argument("--update", action="store_true", help="verify SHA-256 and install latest GitHub release")
     parser.add_argument("--uninstall", action="store_true", help="revert system changes and uninstall Sentinel")
 
     args = parser.parse_args()
-
-    if args.installer:
-        try:
-            from ui.installer_window import run_installer_gui
-            run_installer_gui()
-            sys.exit(0)
-        except (ImportError, ValueError) as err:
-            print(f"[-] Error: Could not launch setup wizard ({err}).")
-            print("[-] Required GUI libraries (GTK4 / Libadwaita / PyGObject) are not installed.")
-            print("[-] Run './install' to install all system dependencies.")
-            sys.exit(1)
 
     if args.gui:
         try:
@@ -369,7 +357,6 @@ def main():
         except (ImportError, ValueError) as err:
             print(f"[-] Error: Could not launch GUI ({err}).")
             print("[-] Required GUI libraries (GTK4 / Libadwaita / PyGObject) are not installed.")
-            print("[-] Run './install' to install all system dependencies.")
             sys.exit(1)
 
     print_banner()
@@ -392,7 +379,7 @@ def main():
                 ok_upd, msg_upd = perform_update(info, log_fn=print)
                 sys.exit(0 if ok_upd else 1)
             else:
-                print("Run 'python3 cli.py --update' or './install' to apply the verified release.")
+                print("Run 'python3 cli.py --update' to apply the verified release.")
         sys.exit(0 if not info.error else 1)
     elif args.setup_all:
         ok = cmd_setup()

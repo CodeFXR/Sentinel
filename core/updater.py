@@ -309,7 +309,7 @@ def perform_update(
     if not update_info.expected_sha256 or not SHA256_RE.match(update_info.expected_sha256.strip()):
         msg = (
             "Security policy: Refusing to apply update without a verified 64-hex SHA-256 digest. "
-            f"Verify SHA-256 manually from {update_info.html_url} and run './install'."
+            f"Verify SHA-256 manually from {update_info.html_url}."
         )
         _log(f"[UPDATER] {msg}")
         return False, msg
@@ -328,8 +328,8 @@ def perform_update(
     )
     if not os.path.isdir(target_dir) or not os.access(target_dir, os.W_OK):
         msg = (
-            f"Installation directory '{target_dir}' requires administrator permissions. "
-            f"Run './install' to upgrade to {update_info.tag_name}."
+            f"Installation directory '{target_dir}' requires administrator permissions "
+            f"to upgrade to {update_info.tag_name}."
         )
         _log(f"[UPDATER] {msg}")
         return False, msg
@@ -504,8 +504,8 @@ def perform_update(
             with open(sys_helper, "rb") as f1, open(new_helper, "rb") as f2:
                 if hashlib.sha256(f1.read()).digest() != hashlib.sha256(f2.read()).digest():
                     helper_sync_note = (
-                        " Run './install' to synchronize the root-owned privileged helper, "
-                        "then restart the application."
+                        " Synchronize the root-owned privileged helper at "
+                        "/usr/libexec/sentinel/privileged_helper.py, then restart the application."
                     )
         except OSError:
             pass

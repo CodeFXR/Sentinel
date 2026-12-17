@@ -34,8 +34,8 @@ jobs:
 
       - name: Lint shell scripts with ShellCheck
         run: |
-          bash -n install
-          shellcheck install install.sh
+          bash -n scripts/test_vm_logon.sh tools/distro_probe.sh
+          shellcheck scripts/test_vm_logon.sh tools/distro_probe.sh
 
       - name: Lint Python codebase with Ruff
         run: ruff check .

@@ -104,8 +104,7 @@ def run_privileged_helper(
     if not helper_path:
         return (
             False,
-            "Protected helper /usr/libexec/sentinel/privileged_helper.py is not installed or not root-owned. "
-            "Run './install' first.",
+            "Protected helper /usr/libexec/sentinel/privileged_helper.py is not installed or not root-owned.",
         )
 
     if is_root:
