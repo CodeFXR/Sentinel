@@ -1,0 +1,923 @@
+//! Enterprise Linux CAC/PIV diagnostics engine (`sentinel doctor`).
+//!
+//! Surfaces real-world workstation and headless server failure modes:
+//! - Tier-1 OS & SSSD local domain mode (`shadowutils` vs `implicit_files`)
+//! - Kernel FIPS 140-3 mode and live OpenSSL 3 `libcrypto.so.3` EVP verification
+//! - DoD PKI bundle validity, rejected/tampered CA checks, expirations, and OS trust status
+//! - `pcscd` socket/service health and active `libpcsclite.so.1` holders via `/proc/*/maps`
+//! - RHEL 9/10 & Fedora Polkit `org.debian.pcsc-lite.access_pcsc` / `access_card` denials
+//! - OpenSC `< 0.27.0` CVE baseline warnings (anchored parser immune to GCC version strings)
+//! - `opensc.conf` SSSD `use_file_caching = no|false|0` and block-scoped driver-override checks
+//! - `p11-kit` module trust and duplicate `opensc.module` detection (honoring basename override)
+//! - GnuPG `scdaemon` CCID lock conflicts (respecting `$GNUPGHOME`)
+//! - OpenSSH `sss_ssh_authorizedkeys` and `pam_ssh_agent_auth` remote-sudo readiness
+//! - SSSD `p11_child` readiness and Dread Ledger audit hash-chain integrity
+
+use crate::audit::AuditSink;
+use crate::fips::sha256_openssl_evp;
+use crate::platform::{PathLayout, PlatformInfo, SupportTier, detect_platform};
+use crate::security::{
+    resolve_system_binary, sanitize_terminal, sanitized_system_command,
+    validate_trusted_system_library,
+};
+use crate::ssh::{discover_pkcs11_library, find_pam_ssh_agent_auth_so};
+use crate::trust::inspect_pki_bundle;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Outcome severity of a single diagnostic check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+    Info,
+}
+
+/// One structured diagnostic finding emitted by `sentinel doctor`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnosticCheck {
+    pub id: String,
+    pub category: String,
+    pub status: CheckStatus,
+    pub summary: String,
+    pub remediation: Option<String>,
+}
+
+/// Aggregated report returned by `run_doctor()`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub platform: PlatformInfo,
+    pub pass_count: usize,
+    pub warn_count: usize,
+    pub fail_count: usize,
+    pub info_count: usize,
+    pub healthy: bool,
+    pub checks: Vec<DiagnosticCheck>,
+}
+
+/// Execute all non-destructive host diagnostics.
+pub fn run_doctor(paths: &PathLayout) -> DoctorReport {
+    let platform = detect_platform();
+    let checks = vec![
+        check_platform(&platform),
+        check_fips(&platform),
+        check_dod_pki(paths, &platform),
+        check_pcscd(),
+        check_polkit_pcsc_denials(),
+        check_opensc_version(),
+        check_opensc_conf(),
+        check_p11_kit_hygiene(),
+        check_scdaemon_conflict(),
+        check_ssh_remote_sudo_readiness(paths),
+        check_sssd_p11_child(paths),
+        check_audit_chain(paths),
+    ];
+
+    let pass_count = checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Pass)
+        .count();
+    let warn_count = checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Warn)
+        .count();
+    let fail_count = checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Fail)
+        .count();
+    let info_count = checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Info)
+        .count();
+
+    DoctorReport {
+        platform,
+        pass_count,
+        warn_count,
+        fail_count,
+        info_count,
+        healthy: fail_count == 0,
+        checks,
+    }
+}
+
+fn check_platform(plat: &PlatformInfo) -> DiagnosticCheck {
+    let status = if plat.support_tier == SupportTier::Tier1 {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Warn
+    };
+    DiagnosticCheck {
+        id: "platform_tier".to_string(),
+        category: "platform".to_string(),
+        status,
+        summary: format!(
+            "{} ({:?}, {:?}, SSSD local mode: {:?})",
+            sanitize_terminal(&plat.pretty_name),
+            plat.family,
+            plat.support_tier,
+            plat.sssd_local_mode
+        ),
+        remediation: if status == CheckStatus::Warn {
+            Some("Tier-1 automated support targets RHEL 9/10 (Rocky/Alma/Fedora) and Ubuntu 22.04/24.04 (Debian 12+).".to_string())
+        } else {
+            None
+        },
+    }
+}
+
+fn check_fips(plat: &PlatformInfo) -> DiagnosticCheck {
+    let evp_ok = sha256_openssl_evp(b"abc").is_ok();
+    match (plat.fips_enabled, evp_ok) {
+        (true, true) => DiagnosticCheck {
+            id: "fips_crypto".to_string(),
+            category: "crypto".to_string(),
+            status: CheckStatus::Pass,
+            summary:
+                "Kernel FIPS 140-3 mode ENABLED; OS OpenSSL 3 libcrypto.so.3 FIPS provider verified"
+                    .to_string(),
+            remediation: None,
+        },
+        (true, false) => DiagnosticCheck {
+            id: "fips_crypto".to_string(),
+            category: "crypto".to_string(),
+            status: CheckStatus::Fail,
+            summary: "Kernel FIPS 140-3 mode ENABLED, but root-owned OS libcrypto.so.3 FIPS provider failed verification"
+                .to_string(),
+            remediation: Some(
+                "Verify OpenSSL 3 runtime libraries (openssl-libs / libssl3) and FIPS crypto-policies."
+                    .to_string(),
+            ),
+        },
+        (false, true) => DiagnosticCheck {
+            id: "fips_crypto".to_string(),
+            category: "crypto".to_string(),
+            status: CheckStatus::Info,
+            summary: "Kernel FIPS mode disabled; root-owned OS OpenSSL 3 libcrypto.so.3 EVP available"
+                .to_string(),
+            remediation: None,
+        },
+        (false, false) => DiagnosticCheck {
+            id: "fips_crypto".to_string(),
+            category: "crypto".to_string(),
+            status: CheckStatus::Info,
+            summary: "Kernel FIPS mode disabled; root-owned OS libcrypto.so.3 not active in current namespace"
+                .to_string(),
+            remediation: Some(
+                "On production FIPS hosts, ensure root-owned openssl-libs / libssl3 is installed under /usr/lib*."
+                    .to_string(),
+            ),
+        },
+    }
+}
+
+fn check_dod_pki(paths: &PathLayout, plat: &PlatformInfo) -> DiagnosticCheck {
+    let dod_dir = paths.pki_dir.join("dod");
+    if !dod_dir.is_dir() {
+        return DiagnosticCheck {
+            id: "dod_pki_bundle".to_string(),
+            category: "trust".to_string(),
+            status: CheckStatus::Fail,
+            summary: format!("DoD PKI bundle directory missing at {}", dod_dir.display()),
+            remediation: Some("Install sentinel-dod-pki or import a DISA .p7b bundle with 'sentinel trust import'.".to_string()),
+        };
+    }
+
+    match inspect_pki_bundle(&dod_dir, plat, &paths.sssd_ca_db, 180) {
+        Ok((rep, _, _)) => {
+            if rep.valid_roots == 0 || !rep.rejected.is_empty() {
+                DiagnosticCheck {
+                    id: "dod_pki_bundle".to_string(),
+                    category: "trust".to_string(),
+                    status: CheckStatus::Fail,
+                    summary: format!(
+                        "{}/{} DoD roots valid, {}/{} intermediates valid, {} REJECTED (first: {})",
+                        rep.valid_roots,
+                        rep.total_roots,
+                        rep.valid_intermediates,
+                        rep.total_intermediates,
+                        rep.rejected.len(),
+                        rep.rejected
+                            .first()
+                            .map(|s| sanitize_terminal(s))
+                            .unwrap_or_else(|| "none".to_string())
+                    ),
+                    remediation: Some(
+                        "Inspect tampered or unanchored certificates with 'sentinel trust verify' and reinstall sentinel-dod-pki."
+                            .to_string(),
+                    ),
+                }
+            } else if !rep.expired.is_empty()
+                || !rep.expiring_soon.is_empty()
+                || !rep.system_trust_installed
+            {
+                DiagnosticCheck {
+                    id: "dod_pki_bundle".to_string(),
+                    category: "trust".to_string(),
+                    status: CheckStatus::Warn,
+                    summary: format!(
+                        "{}/{} roots valid, {}/{} intermediates valid, {} expiring <=180d, {} expired; OS trust={}",
+                        rep.valid_roots,
+                        rep.total_roots,
+                        rep.valid_intermediates,
+                        rep.total_intermediates,
+                        rep.expiring_soon.len(),
+                        rep.expired.len(),
+                        if rep.system_trust_installed {
+                            "installed"
+                        } else {
+                            "not_installed"
+                        }
+                    ),
+                    remediation: Some(if !rep.system_trust_installed {
+                        "Run 'sudo sentinel trust install' to install DoD Root CAs into system trust.".to_string()
+                    } else {
+                        "Refresh sentinel-dod-pki with the latest DISA PKI PKCS#7 bundle before CAs expire.".to_string()
+                    }),
+                }
+            } else {
+                DiagnosticCheck {
+                    id: "dod_pki_bundle".to_string(),
+                    category: "trust".to_string(),
+                    status: CheckStatus::Pass,
+                    summary: format!(
+                        "{}/{} roots and {}/{} intermediates valid; OS trust installed",
+                        rep.valid_roots,
+                        rep.total_roots,
+                        rep.valid_intermediates,
+                        rep.total_intermediates
+                    ),
+                    remediation: None,
+                }
+            }
+        }
+        Err(e) => DiagnosticCheck {
+            id: "dod_pki_bundle".to_string(),
+            category: "trust".to_string(),
+            status: CheckStatus::Fail,
+            summary: format!("Failed to inspect DoD PKI bundle: {e}"),
+            remediation: Some(
+                "Verify sentinel-dod-pki installation and manifest.json.".to_string(),
+            ),
+        },
+    }
+}
+
+fn check_pcscd() -> DiagnosticCheck {
+    let systemctl = resolve_system_binary(&["/usr/bin/systemctl", "/bin/systemctl"]).ok();
+    let (socket_active, svc_active) = if let Some(bin) = systemctl {
+        let sock = sanitized_system_command(&bin)
+            .args(["is-active", "--quiet", "pcscd.socket"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let svc = sanitized_system_command(&bin)
+            .args(["is-active", "--quiet", "pcscd.service"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        (sock, svc)
+    } else {
+        (false, false)
+    };
+    let holders = find_pcsc_client_processes();
+
+    if socket_active || svc_active {
+        DiagnosticCheck {
+            id: "pcscd_daemon".to_string(),
+            category: "hardware".to_string(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "pcscd active (socket={socket_active}, service={svc_active}; {} process(es) mapping libpcsclite.so.1)",
+                holders.len()
+            ),
+            remediation: None,
+        }
+    } else {
+        DiagnosticCheck {
+            id: "pcscd_daemon".to_string(),
+            category: "hardware".to_string(),
+            status: CheckStatus::Warn,
+            summary: "pcscd socket/service is inactive (normal on headless servers without local USB readers)"
+                .to_string(),
+            remediation: Some(
+                "On workstations or console-attached servers, run: sudo systemctl enable --now pcscd.socket pcscd.service"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// Enumerate readable processes currently mapping `libpcsclite.so.1` via `/proc/[0-9]*/maps`.
+pub fn find_pcsc_client_processes() -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let pid_str = fname.to_string_lossy();
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let maps_path = entry.path().join("maps");
+        if let Ok(maps) = fs::read_to_string(&maps_path) {
+            if maps.contains("libpcsclite.so.1") {
+                let comm = fs::read_to_string(entry.path().join("comm"))
+                    .unwrap_or_else(|_| "unknown".to_string());
+                found.push(format!("{}:{}", pid_str, sanitize_terminal(comm.trim())));
+            }
+        }
+    }
+    found
+}
+
+fn check_polkit_pcsc_denials() -> DiagnosticCheck {
+    let Ok(journalctl) = resolve_system_binary(&["/usr/bin/journalctl", "/bin/journalctl"]) else {
+        return DiagnosticCheck {
+            id: "polkit_pcsc_denials".to_string(),
+            category: "polkit".to_string(),
+            status: CheckStatus::Info,
+            summary: "journalctl not installed; skipped Polkit PC/SC denial check".to_string(),
+            remediation: None,
+        };
+    };
+    let out = sanitized_system_command(&journalctl)
+        .args(["-u", "pcscd", "-n", "200", "--no-pager"])
+        .output();
+    match out {
+        Ok(res) if res.status.success() => {
+            let text = String::from_utf8_lossy(&res.stdout);
+            let denials = count_polkit_pcsc_denials(&text);
+            if denials > 0 {
+                DiagnosticCheck {
+                    id: "polkit_pcsc_denials".to_string(),
+                    category: "polkit".to_string(),
+                    status: CheckStatus::Warn,
+                    summary: format!(
+                        "Detected {denials} Polkit pcsc-lite authorization denial(s) in recent pcscd journal logs"
+                    ),
+                    remediation: Some(
+                        "Add a scoped rule in /etc/polkit-1/rules.d/90-sentinel-pcsc.rules for org.debian.pcsc-lite.access_pcsc and access_card."
+                            .to_string(),
+                    ),
+                }
+            } else {
+                DiagnosticCheck {
+                    id: "polkit_pcsc_denials".to_string(),
+                    category: "polkit".to_string(),
+                    status: CheckStatus::Pass,
+                    summary: "No Polkit org.debian.pcsc-lite access denials found in recent pcscd logs"
+                        .to_string(),
+                    remediation: None,
+                }
+            }
+        }
+        _ => DiagnosticCheck {
+            id: "polkit_pcsc_denials".to_string(),
+            category: "polkit".to_string(),
+            status: CheckStatus::Info,
+            summary: "Could not read pcscd journal logs (run as root or systemd-journal group to inspect Polkit PC/SC denials)"
+                .to_string(),
+            remediation: None,
+        },
+    }
+}
+
+/// Count RHEL 9/10 & Fedora Polkit `pcsc-lite` authorization denials in journal text.
+pub fn count_polkit_pcsc_denials(journal_text: &str) -> usize {
+    journal_text
+        .lines()
+        .filter(|l| {
+            l.contains("NOT authorized for action: access_pcsc")
+                || l.contains("NOT authorized for action: access_card")
+        })
+        .count()
+}
+
+fn check_opensc_version() -> DiagnosticCheck {
+    let Ok(opensc_tool) = resolve_system_binary(&["/usr/bin/opensc-tool", "/bin/opensc-tool"])
+    else {
+        return DiagnosticCheck {
+            id: "opensc_cve_floor".to_string(),
+            category: "middleware".to_string(),
+            status: CheckStatus::Info,
+            summary: "opensc-tool not installed (optional on pure SSH-only headless servers)"
+                .to_string(),
+            remediation: Some(
+                "On workstations or local smart card hosts, install the 'opensc' package."
+                    .to_string(),
+            ),
+        };
+    };
+    let out = sanitized_system_command(&opensc_tool)
+        .arg("--version")
+        .output();
+    match out {
+        Ok(res) if res.status.success() => {
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let combined = format!("{stdout} {}", String::from_utf8_lossy(&res.stderr));
+            if let Some((maj, min, pat)) = parse_opensc_semver(&combined) {
+                if (maj, min, pat) < (0, 27, 0) {
+                    DiagnosticCheck {
+                        id: "opensc_cve_floor".to_string(),
+                        category: "middleware".to_string(),
+                        status: CheckStatus::Warn,
+                        summary: format!(
+                            "OpenSC {maj}.{min}.{pat} is below 0.27.0 (check distro backports for CVE-2025-49010 / CVE-2025-66037 / CVE-2025-66215)"
+                        ),
+                        remediation: Some("Upgrade opensc to >= 0.27.0 or verify vendor security backports via rpm -q --changelog opensc / apt changelog opensc.".to_string()),
+                    }
+                } else {
+                    DiagnosticCheck {
+                        id: "opensc_cve_floor".to_string(),
+                        category: "middleware".to_string(),
+                        status: CheckStatus::Pass,
+                        summary: format!(
+                            "OpenSC {maj}.{min}.{pat} meets >= 0.27.0 security baseline"
+                        ),
+                        remediation: None,
+                    }
+                }
+            } else {
+                DiagnosticCheck {
+                    id: "opensc_cve_floor".to_string(),
+                    category: "middleware".to_string(),
+                    status: CheckStatus::Info,
+                    summary: format!("OpenSC installed ({})", sanitize_terminal(combined.trim())),
+                    remediation: None,
+                }
+            }
+        }
+        _ => DiagnosticCheck {
+            id: "opensc_cve_floor".to_string(),
+            category: "middleware".to_string(),
+            status: CheckStatus::Info,
+            summary: "opensc-tool returned non-zero status".to_string(),
+            remediation: None,
+        },
+    }
+}
+
+/// Extract `(major, minor, patch)` from `opensc-tool --version` output, anchored to the
+/// OpenSC prefix (or first line before `[` / `,`) so compiler strings like `[gcc 11.4.1]`
+/// can never be misparsed as OpenSC versions.
+pub fn parse_opensc_semver(text: &str) -> Option<(u32, u32, u32)> {
+    let first_line = text.lines().next()?.trim();
+    let head = first_line
+        .split(['[', ','])
+        .next()
+        .unwrap_or(first_line)
+        .trim();
+
+    let candidate_slice = if let Some(idx) = head.to_ascii_lowercase().find("opensc") {
+        &head[idx + "opensc".len()..]
+    } else {
+        head
+    };
+
+    for token in candidate_slice.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        if token.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() == 3 {
+            if let (Ok(a), Ok(b), Ok(c)) = (
+                parts[0].parse::<u32>(),
+                parts[1].parse::<u32>(),
+                parts[2].parse::<u32>(),
+            ) {
+                return Some((a, b, c));
+            }
+        }
+    }
+    None
+}
+
+/// Parse `opensc.conf` (`scconf` format) stripping `#`, `//`, and `/* ... */` comments
+/// and tracking block depth so per-app overrides are distinguished from global defaults.
+pub fn analyze_opensc_conf(content: &str) -> (bool, bool) {
+    // Strip `/* ... */` block comments first.
+    let mut no_block = String::with_capacity(content.len());
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_block.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+        } else {
+            no_block.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+
+    let mut has_global_driver_lock = false;
+    let mut has_sssd_no_cache = false;
+    let mut brace_depth: usize = 0;
+    let mut in_default_app = false;
+    let mut default_app_depth: usize = 0;
+
+    for raw_line in no_block.lines() {
+        let mut active = raw_line;
+        if let Some(pos) = active.find('#') {
+            active = &active[..pos];
+        }
+        if let Some(pos) = active.find("//") {
+            active = &active[..pos];
+        }
+        let line = active.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("app default") {
+            in_default_app = true;
+            default_app_depth = brace_depth;
+        }
+
+        if let Some((lhs, rhs)) = lower.split_once('=') {
+            let key = lhs.trim();
+            let val = rhs.trim().trim_end_matches(';').trim();
+            if key == "card_drivers" && !val.is_empty() && (brace_depth == 0 || in_default_app) {
+                has_global_driver_lock = true;
+            }
+            if key == "use_file_caching" && matches!(val, "no" | "false" | "0") {
+                has_sssd_no_cache = true;
+            }
+        }
+
+        for ch in line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                if in_default_app && brace_depth <= default_app_depth {
+                    in_default_app = false;
+                }
+            }
+        }
+    }
+
+    (has_global_driver_lock, has_sssd_no_cache)
+}
+
+fn check_opensc_conf() -> DiagnosticCheck {
+    let conf_path = ["/etc/opensc/opensc.conf", "/etc/opensc.conf"]
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file());
+
+    let Some(path) = conf_path else {
+        return DiagnosticCheck {
+            id: "opensc_conf_sssd".to_string(),
+            category: "middleware".to_string(),
+            status: CheckStatus::Info,
+            summary: "No /etc/opensc.conf found".to_string(),
+            remediation: None,
+        };
+    };
+
+    let content = fs::read_to_string(path).unwrap_or_default();
+    let (has_global_driver_lock, has_sssd_no_cache) = analyze_opensc_conf(&content);
+
+    if has_global_driver_lock {
+        DiagnosticCheck {
+            id: "opensc_conf_sssd".to_string(),
+            category: "middleware".to_string(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "{} sets global card_drivers (can break YubiKey/non-CAC tokens); sssd_no_cache={has_sssd_no_cache}",
+                path.display()
+            ),
+            remediation: Some(
+                "Avoid restricting global card_drivers if non-CAC tokens are used; add an 'app /usr/libexec/sssd/p11_child { framework pkcs15 { use_file_caching = no; } }' block for SSSD."
+                    .to_string(),
+            ),
+        }
+    } else if !has_sssd_no_cache {
+        DiagnosticCheck {
+            id: "opensc_conf_sssd".to_string(),
+            category: "middleware".to_string(),
+            status: CheckStatus::Info,
+            summary: format!(
+                "{} present; per-app SSSD use_file_caching = no block not configured",
+                path.display()
+            ),
+            remediation: Some(
+                "For SSSD smart card logon hosts, disable PKCS#15 file caching under 'app /usr/libexec/sssd/p11_child'."
+                    .to_string(),
+            ),
+        }
+    } else {
+        DiagnosticCheck {
+            id: "opensc_conf_sssd".to_string(),
+            category: "middleware".to_string(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "{} sets SSSD-safe use_file_caching = no without global driver lock",
+                path.display()
+            ),
+            remediation: None,
+        }
+    }
+}
+
+fn check_p11_kit_hygiene() -> DiagnosticCheck {
+    let lib_res = discover_pkcs11_library(None);
+    // Per pkcs11.conf(5), `/etc/pkcs11/modules/<name>.module` overrides
+    // `/usr/share/p11-kit/modules/<name>.module` by basename (not a duplicate).
+    // Deduplicate by basename so only DISTINCT module files pointing to opensc-pkcs11.so are flagged.
+    let mut effective_modules: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    for dir in ["/usr/share/p11-kit/modules", "/etc/pkcs11/modules"] {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("module") {
+                    if let (Some(fname), Ok(txt)) = (
+                        p.file_name().and_then(|n| n.to_str()),
+                        fs::read_to_string(&p),
+                    ) {
+                        effective_modules.insert(fname.to_string(), (p, txt));
+                    }
+                }
+            }
+        }
+    }
+
+    let dup_opensc_modules: Vec<String> = effective_modules
+        .values()
+        .filter(|(_, txt)| {
+            txt.lines().any(|l| {
+                let active = l.split('#').next().unwrap_or("").trim();
+                active.starts_with("module:") && active.contains("opensc-pkcs11.so")
+            })
+        })
+        .map(|(p, _)| sanitize_terminal(&p.to_string_lossy()))
+        .collect();
+
+    match lib_res {
+        Ok(lib) => {
+            let verified = validate_trusted_system_library(&lib).is_ok();
+            if dup_opensc_modules.len() > 1 {
+                DiagnosticCheck {
+                    id: "p11_kit_hygiene".to_string(),
+                    category: "middleware".to_string(),
+                    status: CheckStatus::Warn,
+                    summary: format!(
+                        "Trusted PKCS#11 library found ({lib}), but {} overlapping p11-kit opensc module files detected: {}",
+                        dup_opensc_modules.len(),
+                        dup_opensc_modules.join(", ")
+                    ),
+                    remediation: Some("Remove duplicate /etc/pkcs11/modules/*opensc*.module files to avoid duplicate slots and double PIN prompts.".to_string()),
+                }
+            } else {
+                DiagnosticCheck {
+                    id: "p11_kit_hygiene".to_string(),
+                    category: "middleware".to_string(),
+                    status: if verified {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Fail
+                    },
+                    summary: format!("Verified root-owned PKCS#11 library: {lib}"),
+                    remediation: None,
+                }
+            }
+        }
+        Err(e) => DiagnosticCheck {
+            id: "p11_kit_hygiene".to_string(),
+            category: "middleware".to_string(),
+            status: CheckStatus::Info,
+            summary: format!("No root-owned system PKCS#11 library detected ({e})"),
+            remediation: Some(
+                "Install opensc and p11-kit on workstations or local-reader hosts.".to_string(),
+            ),
+        },
+    }
+}
+
+fn check_scdaemon_conflict() -> DiagnosticCheck {
+    let running = resolve_system_binary(&["/usr/bin/pgrep", "/bin/pgrep"])
+        .ok()
+        .and_then(|bin| {
+            sanitized_system_command(&bin)
+                .args(["-x", "scdaemon"])
+                .output()
+                .ok()
+        })
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !running {
+        return DiagnosticCheck {
+            id: "gnupg_scdaemon".to_string(),
+            category: "hardware".to_string(),
+            status: CheckStatus::Pass,
+            summary: "No active GnuPG scdaemon CCID lock conflict".to_string(),
+            remediation: None,
+        };
+    }
+
+    let gnupg_home = std::env::var_os("GNUPGHOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gnupg")));
+    let mut candidates = vec![PathBuf::from("/etc/gnupg/scdaemon.conf")];
+    if let Some(gh) = gnupg_home {
+        candidates.insert(0, gh.join("scdaemon.conf"));
+    }
+
+    let has_disable_ccid = candidates.iter().any(|p| {
+        fs::read_to_string(p)
+            .map(|c| {
+                c.lines()
+                    .any(|l| l.split('#').next().unwrap_or("").trim() == "disable-ccid")
+            })
+            .unwrap_or(false)
+    });
+
+    if has_disable_ccid {
+        DiagnosticCheck {
+            id: "gnupg_scdaemon".to_string(),
+            category: "hardware".to_string(),
+            status: CheckStatus::Pass,
+            summary: "GnuPG scdaemon running with disable-ccid configured".to_string(),
+            remediation: None,
+        }
+    } else {
+        DiagnosticCheck {
+            id: "gnupg_scdaemon".to_string(),
+            category: "hardware".to_string(),
+            status: CheckStatus::Warn,
+            summary: "GnuPG scdaemon is active without 'disable-ccid'; may exclusively lock USB CCID reader"
+                .to_string(),
+            remediation: Some("Add 'disable-ccid' to ~/.gnupg/scdaemon.conf and run 'gpgconf --kill scdaemon'.".to_string()),
+        }
+    }
+}
+
+fn check_ssh_remote_sudo_readiness(paths: &PathLayout) -> DiagnosticCheck {
+    let sss_keys = Path::new("/usr/bin/sss_ssh_authorizedkeys").is_file();
+    let pam_agent = find_pam_ssh_agent_auth_so().is_some();
+    let sshd_configured = paths.sshd_dropin.is_file();
+    let sudo_configured = paths.sudoers_dropin.is_file();
+
+    let status = if sshd_configured || sudo_configured {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Info
+    };
+
+    DiagnosticCheck {
+        id: "ssh_remote_sudo".to_string(),
+        category: "server_ssh".to_string(),
+        status,
+        summary: format!(
+            "sss_ssh_authorizedkeys={sss_keys}, pam_ssh_agent_auth={pam_agent}, sshd_dropin={sshd_configured}, sudoers_dropin={sudo_configured}"
+        ),
+        remediation: if !sshd_configured {
+            Some(
+                "Configure headless server CAC SSH via 'sudo sentinel ssh init-server --dry-run'."
+                    .to_string(),
+            )
+        } else {
+            None
+        },
+    }
+}
+
+fn check_sssd_p11_child(paths: &PathLayout) -> DiagnosticCheck {
+    let p11_child = Path::new("/usr/libexec/sssd/p11_child").is_file();
+    let ca_db = paths.sssd_ca_db.is_file();
+    let status = if p11_child && ca_db {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Info
+    };
+    DiagnosticCheck {
+        id: "sssd_p11_child".to_string(),
+        category: "sssd".to_string(),
+        status,
+        summary: format!(
+            "sssd p11_child={}, sssd_auth_ca_db={}",
+            if p11_child { "present" } else { "missing" },
+            if ca_db { "present" } else { "missing" }
+        ),
+        remediation: if p11_child && !ca_db {
+            Some("Run 'sudo sentinel trust install --sssd-ca-db' to deploy the DoD full chain for SSSD.".to_string())
+        } else {
+            None
+        },
+    }
+}
+
+fn check_audit_chain(paths: &PathLayout) -> DiagnosticCheck {
+    let sink = AuditSink::new(paths.audit_log.clone());
+    match sink.verify_chain() {
+        Ok(rep) if rep.valid => DiagnosticCheck {
+            id: "audit_chain".to_string(),
+            category: "audit".to_string(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "Security audit hash chain valid ({} record(s), path={})",
+                rep.record_count,
+                sanitize_terminal(&rep.path)
+            ),
+            remediation: None,
+        },
+        Ok(rep) => DiagnosticCheck {
+            id: "audit_chain".to_string(),
+            category: "audit".to_string(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "Security audit hash chain INVALID: {}",
+                sanitize_terminal(&rep.errors.join("; "))
+            ),
+            remediation: Some(
+                "Investigate tampering or permissions on the security audit log immediately."
+                    .to_string(),
+            ),
+        },
+        Err(e) => DiagnosticCheck {
+            id: "audit_chain".to_string(),
+            category: "audit".to_string(),
+            status: CheckStatus::Fail,
+            summary: format!("Audit verification error: {e}"),
+            remediation: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::PrivateTempDir;
+
+    #[test]
+    fn parses_opensc_semver_strings_without_gcc_confusion() {
+        assert_eq!(parse_opensc_semver("OpenSC 0.25.1"), Some((0, 25, 1)));
+        assert_eq!(parse_opensc_semver("0.27.0\n"), Some((0, 27, 0)));
+        assert_eq!(
+            parse_opensc_semver("OpenSC 0.25 [rev 123, gcc 11.4.1]"),
+            None
+        );
+        assert_eq!(
+            parse_opensc_semver("OpenSC 0.27.1 [gcc 14.2.1]"),
+            Some((0, 27, 1))
+        );
+        assert_eq!(parse_opensc_semver("invalid"), None);
+    }
+
+    #[test]
+    fn analyzes_opensc_conf_with_comments_and_app_blocks() {
+        let conf = r#"
+/* card_drivers = piv; */
+// card_drivers = cac;
+app /usr/libexec/sssd/p11_child {
+    card_drivers = cac;
+    framework pkcs15 {
+        use_file_caching = false;
+    }
+}
+"#;
+        let (global_lock, no_cache) = analyze_opensc_conf(conf);
+        assert!(!global_lock);
+        assert!(no_cache);
+    }
+
+    #[test]
+    fn counts_polkit_pcsc_denials_in_journal_output() {
+        let sample = "\
+Dec 29 10:00:01 host pcscd[912]: auth.c:146:IsClientAuthorized() Process 4201 (user: 1000) is NOT authorized for action: access_pcsc
+Dec 29 10:00:02 host pcscd[912]: normal log line
+Dec 29 10:00:03 host pcscd[912]: auth.c:146:IsClientAuthorized() Process 4201 (user: 1000) is NOT authorized for action: access_card
+";
+        assert_eq!(count_polkit_pcsc_denials(sample), 2);
+    }
+
+    #[test]
+    fn doctor_runs_cleanly_in_isolated_layout() {
+        let tmp = PrivateTempDir::new("sentinel-doctor-test").unwrap();
+        let mut paths = PathLayout::resolve_default();
+        paths.pki_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("pki");
+        paths.audit_log = tmp.path().join("audit.jsonl");
+        let rep = run_doctor(&paths);
+        assert!(rep.checks.len() >= 10);
+        assert!(rep.checks.iter().any(|c| c.id == "dod_pki_bundle"));
+        assert!(rep.checks.iter().any(|c| c.id == "audit_chain"));
+        assert!(rep.healthy, "unexpected fail checks: {:?}", rep.checks);
+    }
+}

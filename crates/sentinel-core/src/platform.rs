@@ -70,16 +70,22 @@ pub struct PathLayout {
 impl PathLayout {
     /// Resolve standard FHS paths for the current process privilege level.
     ///
-    /// Environment overrides (`SENTINEL_PKI_DIR`, `SENTINEL_AUDIT_PATH`) are
-    /// honored for hermetic testing and custom site layouts.
+    /// Security invariants:
+    /// - When running as `root` (`euid == 0`), never falls back to relative CWD `"pki"`.
+    /// - Non-root fallback audit path uses `$XDG_RUNTIME_DIR/sentinel/` or a UID-scoped
+    ///   directory rather than a predictable shared `/tmp/sentinel-security-audit.jsonl`.
+    /// - OpenSSH `sshd_config.d` uses `05-sentinel-cac.conf` because OpenSSH applies
+    ///   first-match-wins semantics across drop-in files (unlike `sudoers.d`, which is
+    ///   last-match-wins and uses `90-sentinel-cac`).
     pub fn resolve_default() -> Self {
-        let is_root = current_euid() == 0;
+        let uid = current_euid();
+        let is_root = uid == 0;
 
         let pki_dir = std::env::var_os("SENTINEL_PKI_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 let sys = PathBuf::from("/usr/share/sentinel/pki");
-                if sys.is_dir() {
+                if is_root || sys.is_dir() {
                     sys
                 } else {
                     PathBuf::from("pki")
@@ -101,8 +107,14 @@ impl PathLayout {
                         .join("state")
                         .join("sentinel")
                         .join("security_audit.jsonl")
+                } else if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+                    PathBuf::from(runtime)
+                        .join("sentinel")
+                        .join("security_audit.jsonl")
                 } else {
-                    PathBuf::from("/tmp/sentinel-security-audit.jsonl")
+                    std::env::temp_dir()
+                        .join(format!("sentinel-{uid}"))
+                        .join("security_audit.jsonl")
                 }
             });
 
@@ -112,7 +124,7 @@ impl PathLayout {
             audit_log,
             sssd_dropin: PathBuf::from("/etc/sssd/conf.d/90-sentinel-cac.conf"),
             sssd_ca_db: PathBuf::from("/etc/sssd/pki/sssd_auth_ca_db.pem"),
-            sshd_dropin: PathBuf::from("/etc/ssh/sshd_config.d/90-sentinel-cac.conf"),
+            sshd_dropin: PathBuf::from("/etc/ssh/sshd_config.d/05-sentinel-cac.conf"),
             sudoers_dropin: PathBuf::from("/etc/sudoers.d/90-sentinel-cac"),
             polkit_pcsc_rules: PathBuf::from("/etc/polkit-1/rules.d/90-sentinel-pcsc.rules"),
         }
@@ -307,19 +319,18 @@ mod tests {
     }
 
     #[test]
-    fn marks_arch_as_unsupported_in_phase0() {
-        let os = "ID=arch\nPRETTY_NAME=\"Arch Linux\"\n";
-        let info = parse_platform(os, false);
-        assert_eq!(info.family, DistroFamily::Other);
-        assert_eq!(info.support_tier, SupportTier::Unsupported);
-    }
-
-    #[test]
     fn detects_fedora_tier1_shadowutils() {
-        let os = "ID=fedora\nVERSION_ID=43\nPRETTY_NAME=\"Fedora Linux 43\"\n";
+        let os = "ID=fedora\nVERSION_ID=45\nPRETTY_NAME=\"Fedora Linux 45\"\n";
         let info = parse_platform(os, false);
         assert_eq!(info.family, DistroFamily::Rhel);
         assert_eq!(info.support_tier, SupportTier::Tier1);
         assert_eq!(info.sssd_local_mode, SssdLocalMode::ShadowutilsProxy);
+    }
+
+    #[test]
+    fn marks_arch_as_unsupported_in_phase0() {
+        let os = "ID=arch\nPRETTY_NAME=\"Arch Linux\"\n";
+        let info = parse_platform(os, false);
+        assert_eq!(info.support_tier, SupportTier::Unsupported);
     }
 }

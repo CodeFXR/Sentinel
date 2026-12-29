@@ -10,7 +10,7 @@
 
 ## Status
 
-Sentinel is undergoing a clean-slate Rust rewrite (Phase 0 complete).
+Phase 1 (`v0.1` headless core MVP) is complete and verified on the clean-slate pure-Rust AGPL-3.0 architecture.
 
 ## Architecture
 
@@ -19,8 +19,19 @@ Sentinel splits cleanly into three independently installable packages with stric
 | Package | Target hosts | Purpose | Runtime footprint |
 | --- | --- | --- | --- |
 | `sentinel-dod-pki` | Servers and workstations | Versioned DoD Root CAs and DISA PKI trust bundle (`noarch` data package) | Data files only (`/usr/share/sentinel/pki/dod/`) |
-| `sentinel-core` | Servers and workstations | Headless `/usr/bin/sentinel` CLI, diagnostics, trust, card/PIN, OpenSSH/remote-sudo, SSSD/PAM, and hash-chained security audit engine | Pure Rust, `libc`-only (zero GUI, X11, Wayland, or Polkit dependencies) |
+| `sentinel-core` | Servers and workstations | Headless `/usr/bin/sentinel` CLI, diagnostics, trust, card/PIN, OpenSSH/remote-sudo, SSSD/PAM, and hash-chained security audit engine | Pure Rust, `libc`-only (1.2 MB release binary; zero GUI, X11, Wayland, or Polkit dependencies) |
 | `sentinel` *(Phase 3)* | Workstations only | Optional Slint desktop ActivClient interface, browser/Omnissa Horizon integration, and lock-on-removal | Depends on `sentinel-core` and `sentinel-dod-pki` |
+
+## Active Phase 1 Commands (`sentinel-core`)
+
+| Command | Capability |
+| --- | --- |
+| `sentinel status [--json]` | Platform tier, FIPS 140-3 posture, SSSD local-domain mode, FHS layout, and audit chain status |
+| `sentinel doctor [--json]` | 12-check diagnostics: Tier-1 OS, FIPS OpenSSL 3 provider, DoD PKI integrity, `pcscd` + `/proc/*/maps` holders, Polkit PC/SC denials, OpenSC CVE baseline, `opensc.conf` SSSD cache check, `p11-kit` module hygiene, GnuPG `scdaemon`, SSH/remote-sudo, SSSD `p11_child`, and audit chain |
+| `sentinel trust status\|verify\|install\|rollback\|import` | Root-anchored DoD PKI lifecycle with fail-closed isolated OpenSSL chain verification (`-no-CAfile -no-CApath -no-CAstore`), `DoD_Root_CA_4` ASN.1 compatibility, single-root expiry survival, `.p7b`/PEM import, `--sssd-ca-db`, and automatic rollback |
+| `sentinel card readers\|info\|export\|pin-status\|pin-change` | Multi-reader PC/SC engine (no YubiKey shadowing), Discovery `0x7E` PIN policy, CHUID Tag `0x34` GUID, 5-bit BCD FASC-N with LRC check, PIV + retired key slots (`0x5FC10C`), 64 KiB capped GZIP decompression, and page-isolated `PinBuffer` PIN change |
+| `sentinel ssh export-key\|init-client\|init-server\|enable-remote-sudo\|disable-remote-sudo` | Host-scoped workstation `PKCS11Provider` drop-ins (wildcards rejected), `05-sentinel-cac.conf` SSH server config with `sshd -t` + effective `sshd -T` validation and rollback, and hardened `visudo -cf` + `pam_ssh_agent_auth` remote `sudo` preserving password fallback |
+| `sentinel audit status\|verify [--json]` | Dread Ledger hash-chained JSONL audit verification across active and `.1` rotated segments |
 
 ## Tier-1 Supported Platforms
 
@@ -30,18 +41,20 @@ Sentinel splits cleanly into three independently installable packages with stric
 ## Building Locally
 
 ```bash
-cargo test --workspace
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo build --release -p sentinel-cli
 ./scripts/check_boundaries.sh target/release/sentinel
-./target/release/sentinel status --json
+./scripts/vm_smoke_test.sh target/release/sentinel ./pki
 ```
 
 ## Security Properties
 
-- Memory-hardened `PinBuffer` checks `mlock` status and wipes bytes (`zeroize`) strictly before `munlock`.
-- Kernel FIPS 140-3 mode (`/proc/sys/crypto/fips_enabled == 1`) routes SHA-256 through OS `libcrypto.so.3` (`EVP_Digest`) and fails closed if unavailable.
-- Dread Ledger Wave 0 hash-chained JSONL audit log (`0600`, `O_NOFOLLOW`, `O_NONBLOCK`, `flock`, 1 MiB `.1` rotation tombstone, secret-pattern refusal).
+- Page-isolated `PinBuffer` backed by dedicated anonymous `mmap` + `mlock` + Linux `MADV_DONTDUMP`, fed byte-by-byte via raw `libc::read` from `/dev/tty` (never `std::io::Stdin` heap buffers) and volatile-zeroized strictly before `munlock` + `munmap`.
+- Kernel FIPS 140-3 mode (`/proc/sys/crypto/fips_enabled == 1`) routes SHA-256 through a process-cached, root-owned OS `libcrypto.so.3` (`EVP_Digest`) after verifying the OpenSSL 3 FIPS provider is active, failing closed if unavailable.
+- Dread Ledger hash-chained JSONL audit log (`0600`, owner UID verification, `O_NOFOLLOW`, `O_NONBLOCK`, dedicated sibling `.lock` file across rotation, 1 MiB `.1` rotation tombstone, missing-active-log tamper detection, and secret-pattern refusal).
+- Atomic file mutations pinned via `O_DIRECTORY | O_NOFOLLOW` parent directory descriptors (`openat`, `fchmod`, `fsync`, `renameat`, parent `fsync`) and fixed absolute paths for privileged tools.
 - No in-app tarball self-updater; all updates ship through signed OS packages and Cosign-verified releases.
 
 > **Disclaimer:** Unofficial open-source software. Not affiliated with, sponsored by, or endorsed by the U.S. Department of Defense (DoD) or the Defense Information Systems Agency (DISA).
