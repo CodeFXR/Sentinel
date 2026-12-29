@@ -1,0 +1,84 @@
+name: Sentinel CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Rust Lint, Test, and Boundary Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace -- --nocapture
+
+      - name: Build headless release binary
+        run: cargo build --release --locked -p sentinel-cli
+
+      - name: Lint shell scripts
+        run: |
+          bash -n scripts/check_boundaries.sh scripts/vm_smoke_test.sh
+          shellcheck scripts/check_boundaries.sh scripts/vm_smoke_test.sh
+
+      - name: Enforce architecture and hygiene boundaries
+        run: ./scripts/check_boundaries.sh target/release/sentinel
+
+      - name: Upload headless binary for container smoke tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-linux-amd64
+          path: target/release/sentinel
+
+  tier1-container-smoke:
+    name: Tier-1 Headless Smoke (${{ matrix.name }})
+    needs: verify
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Rocky Linux 9
+            image: rockylinux:9-minimal
+          - name: Ubuntu 24.04 LTS
+            image: ubuntu:24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled headless binary
+        uses: actions/download-artifact@v4
+        with:
+          name: sentinel-linux-amd64
+          path: /tmp/sentinel-bin
+
+      - name: Run clean-room headless smoke test
+        run: |
+          chmod 0755 /tmp/sentinel-bin/sentinel
+          ./scripts/vm_smoke_test.sh /tmp/sentinel-bin/sentinel "$PWD/pki"

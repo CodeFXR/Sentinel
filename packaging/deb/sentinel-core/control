@@ -1,0 +1,16 @@
+Source: sentinel-core
+Section: admin
+Priority: optional
+Maintainer: CodeFXR <support@codefxr.com>
+Build-Depends: debhelper-compat (= 13), cargo, rustc
+Standards-Version: 4.6.2
+Homepage: https://github.com/CodeFXR/Sentinel
+
+Package: sentinel-core
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: sentinel-dod-pki, opensc, p11-kit, pcscd, sssd
+Description: Headless DoD CAC/PIV authentication, trust, and diagnostics engine
+ Sentinel Core provides the headless native Rust CLI (sentinel) for DoD Common
+ Access Card (CAC) and federal PIV management on Linux servers and workstations
+ with zero desktop GUI dependencies.

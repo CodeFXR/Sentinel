@@ -1,0 +1,21 @@
+[package]
+name = "sentinel-cli"
+description = "Headless CLI entrypoint (`sentinel`) for DoD CAC/PIV server and workstation management"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sentinel"
+path = "src/main.rs"
+
+[dependencies]
+sentinel-core = { path = "../sentinel-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

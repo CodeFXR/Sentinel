@@ -1,0 +1,53 @@
+Name:           sentinel-core
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Headless DoD CAC/PIV authentication, trust, and diagnostics engine for Linux
+License:        AGPL-3.0-only
+URL:            https://github.com/CodeFXR/Sentinel
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  cargo
+BuildRequires:  rust >= 1.85
+
+# Strictly headless runtime dependencies: zero GTK, Slint, X11, Wayland, or Polkit deps.
+Requires:       glibc
+Recommends:     sentinel-dod-pki
+Recommends:     opensc
+Recommends:     p11-kit
+Recommends:     pcsc-lite
+Recommends:     sssd
+
+%description
+Sentinel Core provides the headless native Rust CLI (`sentinel`) for DoD Common
+Access Card (CAC) and federal PIV management on Linux servers and workstations.
+Includes platform/FIPS diagnostics, hash-chained security auditing, DoD PKI trust
+orchestration, OpenSSH/remote-sudo smart card workflows, and SSSD/PAM integration
+without any desktop GUI dependencies.
+
+%prep
+%autosetup -n sentinel-%{version}
+
+%build
+# Offline reproducible builds expect vendored crates configured in .cargo/config.toml
+if [ -d vendor ]; then
+    cargo build --release --offline --locked -p sentinel-cli
+else
+    cargo build --release --locked -p sentinel-cli
+fi
+
+%install
+rm -rf %{buildroot}
+install -D -m 0755 target/release/sentinel %{buildroot}%{_bindir}/sentinel
+install -d -m 0750 %{buildroot}%{_localstatedir}/log/sentinel
+install -d -m 0755 %{buildroot}%{_sysconfdir}/sentinel
+
+%files
+%license LICENSE
+%doc README.md
+%{_bindir}/sentinel
+%dir %attr(0750, root, root) %{_localstatedir}/log/sentinel
+%dir %attr(0755, root, root) %{_sysconfdir}/sentinel
+
+%changelog
+* Tue Dec 29 2026 CodeFXR <support@codefxr.com> - 0.1.0-1
+- Initial clean-slate pure-Rust headless sentinel-core package (Phase 0)

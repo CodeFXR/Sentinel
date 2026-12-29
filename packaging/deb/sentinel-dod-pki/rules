@@ -1,0 +1,13 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+
+override_dh_auto_install:
+	install -d -m 0755 debian/sentinel-dod-pki/usr/share/sentinel/pki/dod/roots
+	install -d -m 0755 debian/sentinel-dod-pki/usr/share/sentinel/pki/dod/intermediates
+	install -m 0644 pki/dod/manifest.json debian/sentinel-dod-pki/usr/share/sentinel/pki/dod/manifest.json
+	install -m 0644 pki/dod/roots/*.crt debian/sentinel-dod-pki/usr/share/sentinel/pki/dod/roots/
+	install -m 0644 pki/dod/intermediates/*.crt debian/sentinel-dod-pki/usr/share/sentinel/pki/dod/intermediates/

@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "package": "sentinel-dod-pki",
+  "profile": "dod-nipr",
+  "bundle_version": "2026.12.29",
+  "validation_policy": "root_anchored_dynamic",
+  "notes": "Ship official DoD Root CAs as trust anchors and validate intermediate CAs dynamically by signature chaining, BasicConstraints(CA:TRUE), and UTC validity window rather than compile-time intermediate allowlists.",
+  "roots": [
+    {
+      "file": "roots/DoD_Root_CA_3.crt",
+      "cn": "DoD Root CA 3",
+      "not_after_utc": "2029-12-30T21:21:01Z",
+      "der_sha256": "b107b33f453e5510f68e513110c6f6944bacc263df0137f821c1b3c2f8f863d2"
+    },
+    {
+      "file": "roots/DoD_Root_CA_4.crt",
+      "cn": "DoD Root CA 4",
+      "not_after_utc": "2032-07-25T19:48:23Z",
+      "der_sha256": "559a5189452b13f8233f0022363c06f26e3c517c1d4b77445035959df3244f74"
+    },
+    {
+      "file": "roots/DoD_Root_CA_5.crt",
+      "cn": "DoD Root CA 5",
+      "not_after_utc": "2041-06-14T14:00:11Z",
+      "der_sha256": "1f4ede9dc2a241f6521bf518424acd49ebe84420e69daf5bac57af1f8ee294a9"
+    },
+    {
+      "file": "roots/DoD_Root_CA_6.crt",
+      "cn": "DoD Root CA 6",
+      "not_after_utc": "2053-01-24T17:48:47Z",
+      "der_sha256": "2a5e41aca93df7cc496d2369b7a0a037045d502f1abaaf76975fc07c6660cf93"
+    }
+  ],
+  "intermediates_dir": "intermediates"
+}

@@ -1,0 +1,5 @@
+sentinel-dod-pki (2026.12.29-1) unstable; urgency=medium
+
+  * Initial architecture-independent sentinel-dod-pki data package (Phase 0).
+
+ -- CodeFXR <support@codefxr.com>  Tue, 29 Dec 2026 14:00:00 -0700
