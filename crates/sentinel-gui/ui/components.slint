@@ -59,8 +59,8 @@ export component ActionButton inherits Rectangle {
     in property <bool> busy: false;
     callback clicked();
 
-    height: 36px;
-    min-width: 96px;
+    height: 34px;
+    min-width: 84px;
     border-radius: Tokens.radius-sm;
     border-width: 1px;
     opacity: root.enabled && !root.busy ? 1.0 : 0.48;
@@ -75,8 +75,8 @@ export component ActionButton inherits Rectangle {
                 : root.variant == "destructive" ? Tokens.status-danger
                 : Tokens.border-strong;
 
-    animate background { duration: 120ms; }
-    animate border-color { duration: 120ms; }
+    animate background { duration: 110ms; }
+    animate border-color { duration: 110ms; }
 
     fs := FocusScope {
         enabled: root.enabled && !root.busy;
@@ -96,8 +96,8 @@ export component ActionButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
+        padding-left: 12px;
+        padding-right: 12px;
         alignment: center;
 
         Text {
@@ -118,7 +118,7 @@ export component NavItem inherits Rectangle {
     in property <bool> selected: false;
     callback clicked();
 
-    height: 38px;
+    height: 36px;
     border-radius: Tokens.radius-sm;
     border-width: 1px;
     background: root.selected ? Tokens.accent-tint
@@ -135,8 +135,8 @@ export component NavItem inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 10px;
+        padding-left: 11px;
+        padding-right: 9px;
         spacing: 8px;
         alignment: space-between;
 
@@ -146,6 +146,7 @@ export component NavItem inherits Rectangle {
             font-weight: root.selected ? 600 : 500;
             vertical-alignment: center;
             color: root.selected ? Tokens.text-primary : Tokens.text-secondary;
+            overflow: elide;
         }
 
         if root.badge != "": Rectangle {
@@ -176,7 +177,7 @@ export component SegmentButton inherits Rectangle {
     in property <bool> selected: false;
     callback clicked();
 
-    height: 32px;
+    height: 30px;
     border-radius: Tokens.radius-sm;
     border-width: 1px;
     background: root.selected ? Tokens.accent-tint
@@ -192,8 +193,8 @@ export component SegmentButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
+        padding-left: 10px;
+        padding-right: 10px;
         alignment: center;
         Text {
             text: root.label;
@@ -207,7 +208,6 @@ export component SegmentButton inherits Rectangle {
 
 export component FieldInput inherits Rectangle {
     in property <string> placeholder: "";
-    in property <bool> secret: false;
     in-out property <string> value;
     callback accepted();
 
@@ -224,7 +224,6 @@ export component FieldInput inherits Rectangle {
 
         ti := TextInput {
             text <=> root.value;
-            input-type: root.secret ? InputType.password : InputType.text;
             font-size: Tokens.font-body;
             color: Tokens.text-primary;
             selection-background-color: Tokens.accent-primary;
@@ -243,6 +242,81 @@ export component FieldInput inherits Rectangle {
         font-size: Tokens.font-body;
         color: Tokens.text-muted;
         vertical-alignment: center;
+    }
+}
+
+// Crisp vector-dot PIN input: never relies on font password bullet glyphs (zero tofu squares).
+export component PinInputField inherits Rectangle {
+    in property <string> placeholder: "Enter 6-8 digit CAC PIN";
+    in property <int> dot-count: 0;
+    in-out property <string> value;
+    callback edited(string);
+    callback accepted();
+    callback escaped();
+
+    public function focus-input() {
+        ti.focus();
+    }
+
+    height: 38px;
+    border-radius: Tokens.radius-sm;
+    border-width: 1px;
+    background: Tokens.bg-input;
+    border-color: ti.has-focus ? Tokens.border-focus : Tokens.border-strong;
+
+    // Real TextInput underneath captures digits/Backspace/Enter natively with transparent ink.
+    ti := TextInput {
+        x: 0px;
+        width: parent.width;
+        height: parent.height;
+        text <=> root.value;
+        input-type: InputType.password;
+        color: transparent;
+        selection-background-color: transparent;
+        selection-foreground-color: transparent;
+        vertical-alignment: center;
+        single-line: true;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.escaped();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if root.dot-count == 0 && root.placeholder != "": Text {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: root.placeholder;
+        font-size: Tokens.font-body;
+        color: Tokens.text-muted;
+        vertical-alignment: center;
+    }
+
+    HorizontalLayout {
+        x: 12px;
+        height: parent.height;
+        spacing: 7px;
+        alignment: start;
+
+        for _ in min(root.dot-count, 20): Rectangle {
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            y: (parent.height - self.height) / 2;
+            background: Tokens.text-primary;
+        }
+
+        if ti.has-focus: Rectangle {
+            width: 2px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            background: Tokens.accent-primary;
+        }
     }
 }
 

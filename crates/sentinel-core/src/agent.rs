@@ -21,22 +21,26 @@ use crate::card::read_pin_from_tty;
 use crate::error::{Result, SentinelError};
 use crate::fips::sha256_bytes;
 use crate::platform::current_euid;
-use crate::security::{PinBuffer, sanitize_terminal, validate_trusted_system_library};
+use crate::security::{
+    PinBuffer, resolve_system_binary, sanitize_terminal, validate_trusted_system_library,
+};
 use crate::ssh::discover_pkcs11_library;
 use libloading::{Library, Symbol};
 use serde::Serialize;
 use sha2::{Digest, Sha384, Sha512};
 use std::ffi::c_void;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x509_parser::prelude::*;
+use zeroize::Zeroize;
 
 // OpenSSH agent wire protocol message types.
 const SSH_AGENT_FAILURE: u8 = 5;
@@ -995,10 +999,201 @@ pub fn start_zero_trust_agent(
     Ok(handle)
 }
 
-/// Default CLI PIN prompt: uses `zenity --password` when a GUI session is available and stdin is
-/// not a TTY, otherwise reads via raw `/dev/tty` `PinBuffer`.
+/// Check whether a native OS system-modal pinentry helper (`pinentry-gnome3` or `pinentry-qt`)
+/// is installed so Wayland/GNOME/KDE can pop the PIN dialog directly over active terminals.
+pub fn find_system_pinentry_binary() -> Option<PathBuf> {
+    resolve_system_binary(&["/usr/bin/pinentry-gnome3", "/usr/bin/pinentry-qt"]).ok()
+}
+
+fn assuan_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'%' => out.push_str("%25"),
+            b'\r' => out.push_str("%0D"),
+            b'\n' => out.push_str("%0A"),
+            0x00..=0x1F | 0x7F => {}
+            _ => out.push(b as char),
+        }
+    }
+    out
+}
+
+fn assuan_unescape_to_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if input[i] == b'%' && i + 2 < input.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Prompt for the user's DoD CAC PIN via the OS privileged system-modal prompter
+/// (`pinentry-gnome3` / `pinentry-qt`) over Assuan stdin/stdout.
+///
+/// On GNOME Wayland, `pinentry-gnome3` talks directly to `org.gnome.keyring.SystemPrompter`
+/// (`gcr-prompter`), guaranteeing immediate foreground focus above terminals and browsers,
+/// native password dots, compact layout, and zero PIN exposure in argv or environment.
+pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<PinBuffer>> {
+    let Some(pinentry_bin) = find_system_pinentry_binary() else {
+        return Err(SentinelError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "system pinentry helper not found",
+        )));
+    };
+
+    let mut cmd = Command::new(&pinentry_bin);
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| SentinelError::Io(std::io::Error::other("pinentry missing stdin")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| SentinelError::Io(std::io::Error::other("pinentry missing stdout")))?;
+    let mut reader = BufReader::new(stdout);
+
+    let mut line = String::new();
+    // Consume initial greeting ("OK Pleased to meet you").
+    reader.read_line(&mut line)?;
+    if !line.starts_with("OK") {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SentinelError::Security(
+            "pinentry did not emit OK greeting".into(),
+        ));
+    }
+
+    let warn_suffix = if req.final_try_warning {
+        "\nWARNING: FINAL PIN ATTEMPT REMAINING."
+    } else if req.retries_low_warning {
+        "\nNotice: Smart card PIN retry count is low."
+    } else {
+        ""
+    };
+    let desc = format!(
+        "Authorize SSH / sudo signature with {} ({}).{warn_suffix}",
+        sanitize_terminal(&req.key_label),
+        sanitize_terminal(&req.algorithm)
+    );
+
+    let setup_cmds = [
+        "SETTITLE Sentinel".to_string(),
+        format!("SETDESC {}", assuan_escape(&desc)),
+        "SETPROMPT CAC PIN:".to_string(),
+        "SETOK Approve".to_string(),
+        "SETCANCEL Deny".to_string(),
+    ];
+
+    for c in &setup_cmds {
+        writeln!(stdin, "{c}")?;
+        stdin.flush()?;
+        line.clear();
+        reader.read_line(&mut line)?;
+    }
+
+    writeln!(stdin, "GETPIN")?;
+    stdin.flush()?;
+
+    let mut pin_result: Option<PinBuffer> = None;
+    let mut raw_line = Vec::new();
+    loop {
+        raw_line.clear();
+        let n = reader.read_until(b'\n', &mut raw_line)?;
+        if n == 0 {
+            break;
+        }
+        while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
+            raw_line.pop();
+        }
+        if raw_line.starts_with(b"D ") {
+            let mut unescaped = assuan_unescape_to_bytes(&raw_line[2..]);
+            raw_line.zeroize();
+            if !unescaped.is_empty() {
+                pin_result = Some(PinBuffer::from_bytes(unescaped.clone()));
+            }
+            unescaped.zeroize();
+        } else if raw_line.starts_with(b"OK") {
+            raw_line.zeroize();
+            break;
+        } else if raw_line.starts_with(b"ERR") {
+            let err_text = String::from_utf8_lossy(&raw_line).to_ascii_lowercase();
+            raw_line.zeroize();
+            let is_cancel = err_text.contains("83886179") || err_text.contains("cancel");
+            if !is_cancel {
+                let _ = writeln!(stdin, "BYE");
+                let _ = stdin.flush();
+                drop(stdin);
+                let _ = child.wait();
+                return Err(SentinelError::Io(std::io::Error::other(format!(
+                    "system pinentry failed: {}",
+                    err_text.trim()
+                ))));
+            }
+            pin_result = None;
+            break;
+        } else {
+            raw_line.zeroize();
+        }
+    }
+
+    let _ = writeln!(stdin, "BYE");
+    let _ = stdin.flush();
+    drop(stdin);
+    let _ = child.wait();
+    Ok(pin_result)
+}
+
+/// Default CLI PIN prompt: prefers OS system-modal `pinentry-gnome3`/`pinentry-qt` (takes
+/// immediate priority over terminals on Wayland), then `zenity`, then raw `/dev/tty`.
 pub fn default_cli_pin_prompt() -> PinPromptFn {
     Arc::new(|req: &AgentSignPrompt| {
+        let has_gui =
+            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+        if has_gui && find_system_pinentry_binary().is_some() {
+            return prompt_pin_via_system_pinentry(req);
+        }
+
         let warn = if req.final_try_warning {
             " [FINAL PIN ATTEMPT REMAINING]"
         } else if req.retries_low_warning {
@@ -1011,15 +1206,13 @@ pub fn default_cli_pin_prompt() -> PinPromptFn {
             req.key_label, req.algorithm
         );
 
-        let has_gui =
-            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
         if has_gui && Path::new("/usr/bin/zenity").is_file() {
-            let title = format!("Sentinel Zero Trust CAC PIN{warn}");
+            let title = format!("Sentinel{warn}");
             let body = format!(
-                "Enter your DoD CAC PIN to authorize {} signing with {} (PID {}):",
-                req.algorithm, req.key_label, req.peer_pid
+                "Enter your DoD CAC PIN to authorize {} signing with {}:",
+                req.algorithm, req.key_label
             );
-            let out = std::process::Command::new("/usr/bin/zenity")
+            let out = Command::new("/usr/bin/zenity")
                 .args(["--entry", "--hide-text", "--title", &title, "--text", &body])
                 .output()?;
             if !out.status.success() {
@@ -1517,6 +1710,9 @@ mod tests {
 
     #[test]
     fn encodes_mpint_and_sign_request_wire_protocol() {
+        assert_eq!(assuan_escape("hello\n100%"), "hello%0A100%25");
+        assert_eq!(assuan_unescape_to_bytes(b"12%2534%0A"), b"12%34\n");
+
         let mut buf = Vec::new();
         write_ssh_mpint(&mut buf, &[0x00, 0x00, 0x80, 0x01]);
         assert_eq!(buf, vec![0, 0, 0, 3, 0x00, 0x80, 0x01]);

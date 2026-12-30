@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Sentinel
+Comment=DoD CAC and Smart Card Manager for Linux
+Exec=sentinel-gui
+Icon=sentinel
+Terminal=false
+Categories=Security;System;Utility;
+StartupWMClass=sentinel-gui
+StartupNotify=true
