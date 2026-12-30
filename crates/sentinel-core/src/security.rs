@@ -691,6 +691,8 @@ pub fn resolve_system_binary(candidates: &[&str]) -> Result<PathBuf> {
         "/bin/",
         "/sbin/",
         "/usr/libexec/",
+        "/usr/lib/x86_64-linux-gnu/sssd/",
+        "/usr/lib/aarch64-linux-gnu/sssd/",
     ];
     for cand in candidates {
         if !cand.starts_with('/') {
@@ -720,6 +722,100 @@ pub fn resolve_system_binary(candidates: &[&str]) -> Result<PathBuf> {
             candidates.join(", ")
         ),
     )))
+}
+
+/// Safely remove a regular file pinned via `O_DIRECTORY | O_NOFOLLOW` parent fd and `unlinkat`,
+/// refusing symbolic links or non-regular files. Returns `Ok(true)` if removed, `Ok(false)` if absent.
+pub fn remove_file_pinned(target_path: &Path) -> Result<bool> {
+    let parent = target_path.parent().ok_or_else(|| {
+        SentinelError::InvalidInput(format!(
+            "target path has no parent directory: {}",
+            target_path.display()
+        ))
+    })?;
+    let base_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| SentinelError::InvalidInput("invalid target filename".to_string()))?;
+    if base_name.contains('/') || base_name == "." || base_name == ".." {
+        return Err(SentinelError::Security(format!(
+            "invalid target filename: {base_name}"
+        )));
+    }
+
+    let dir_fd = match open_dir_nofollow(parent) {
+        Ok(fd) => fd,
+        Err(SentinelError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+
+    let c_base = CString::new(base_name)
+        .map_err(|_| SentinelError::InvalidInput("target filename contains NUL".into()))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_base.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(SentinelError::Io(err));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(SentinelError::Security(format!(
+            "refusing to unlink non-regular file or symbolic link: {}",
+            target_path.display()
+        )));
+    }
+
+    let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_base.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(SentinelError::Io(std::io::Error::last_os_error()));
+    }
+    unsafe {
+        let _ = libc::fsync(dir_fd.as_raw_fd());
+    }
+    Ok(true)
+}
+
+/// Verify that an existing directory and all its ancestor directories up to `/` are non-symlinks,
+/// root-owned (`uid == 0`), and have zero forbidden permission bits set in `forbidden_mode_mask`.
+pub fn verify_root_owned_dir_and_ancestors(dir: &Path, forbidden_mode_mask: u32) -> Result<()> {
+    let mut cur = Some(dir);
+    let mut is_leaf = true;
+    while let Some(p) = cur {
+        let meta = fs::symlink_metadata(p)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(SentinelError::Security(format!(
+                "path {} is not a real directory (symlink or non-dir refused)",
+                p.display()
+            )));
+        }
+        if meta.uid() != 0 {
+            return Err(SentinelError::Security(format!(
+                "directory {} is not root-owned (uid={})",
+                p.display(),
+                meta.uid()
+            )));
+        }
+        let mask = if is_leaf { forbidden_mode_mask } else { 0o022 };
+        if (meta.mode() & mask) != 0 {
+            return Err(SentinelError::Security(format!(
+                "directory {} has overly permissive mode {:o}",
+                p.display(),
+                meta.mode() & 0o777
+            )));
+        }
+        is_leaf = false;
+        cur = p.parent();
+    }
+    Ok(())
 }
 
 /// Build a `Command` targeting a resolved system executable with sanitized `PATH`

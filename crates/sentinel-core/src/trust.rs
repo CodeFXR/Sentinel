@@ -27,14 +27,15 @@ use crate::security::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 use x509_parser::pem::Pem;
 use x509_parser::prelude::*;
+use x509_parser::revocation_list::CertificateRevocationList;
 
 const MAX_CERT_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_CRL_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_AGGREGATE_CRL_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PKCS7_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_WARN_DAYS: i64 = 180;
 const SUPPORTED_MANIFEST_SCHEMA: u32 = 1;
@@ -1346,46 +1347,40 @@ fn prune_stale_crt_files(dir: &Path, keep_stems: &HashSet<String>) -> Result<()>
     Ok(())
 }
 
-/// Pipe raw in-memory PKCS#7 bytes to `/usr/bin/openssl pkcs7` stdin with bounded stdout capture
-/// (zero TOCTOU re-open and zero `-in` dash/flag injection).
+/// Stage bounded in-memory PKCS#7 bytes into a private `0600` temp file and extract
+/// PEM certificates via `/usr/bin/openssl pkcs7 -in <staged>` (zero TOCTOU, zero `-`
+/// flag injection, and zero 64 KiB OS pipe deadlock on large bundles).
 fn extract_certs_from_pkcs7_bytes(raw: &[u8]) -> Result<Vec<u8>> {
     let openssl_bin = resolve_openssl_bin()?;
+    let tmp = PrivateTempDir::new("sentinel-pkcs7-extract")?;
+    let staged_in = tmp.path().join("bundle.p7b");
+    write_file_atomic(&staged_in, raw, 0o600)?;
+
     for inform in ["DER", "PEM"] {
-        let mut child = sanitized_system_command(&openssl_bin)
-            .args(["pkcs7", "-inform", inform, "-print_certs"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+        let out = sanitized_system_command(&openssl_bin)
+            .args(["pkcs7", "-inform", inform, "-print_certs", "-in"])
+            .arg(&staged_in)
+            .output()
             .map_err(|e| {
-                SentinelError::InvalidInput(format!("failed to spawn openssl pkcs7: {e}"))
+                SentinelError::InvalidInput(format!("failed to invoke openssl pkcs7: {e}"))
             })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(raw);
-        }
-
-        let mut stdout_buf = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            let _ = stdout
-                .take(MAX_PKCS7_OUTPUT_BYTES.saturating_add(1))
-                .read_to_end(&mut stdout_buf);
-        }
-        let status = child.wait()?;
-        if stdout_buf.len() as u64 > MAX_PKCS7_OUTPUT_BYTES {
+        if out.stdout.len() as u64 > MAX_PKCS7_OUTPUT_BYTES {
             return Err(SentinelError::Security(format!(
                 "PKCS#7 extracted PEM output exceeded {MAX_PKCS7_OUTPUT_BYTES} byte cap"
             )));
         }
-        if status.success()
-            && (stdout_buf
+        if out.status.success()
+            && (out
+                .stdout
                 .windows(b"-----BEGIN CERTIFICATE-----".len())
                 .any(|w| w == b"-----BEGIN CERTIFICATE-----")
-                || stdout_buf
+                || out
+                    .stdout
                     .windows(b"-----BEGIN X509 CERTIFICATE-----".len())
                     .any(|w| w == b"-----BEGIN X509 CERTIFICATE-----"))
         {
-            return Ok(stdout_buf);
+            return Ok(out.stdout);
         }
     }
     Err(SentinelError::InvalidInput(
@@ -1431,6 +1426,330 @@ fn unique_cert_filename(cn: &str, der_sha256: &str, used: &mut HashSet<String>) 
         }
     }
     candidate
+}
+
+/// Result of offline/air-gapped CRL bundle validation and installation (`sentinel trust crl-install`).
+#[derive(Debug, Clone, Serialize)]
+pub struct CrlInstallResult {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub crls_validated: usize,
+    pub signature_verified: bool,
+    pub output_path: String,
+    pub warnings: Vec<String>,
+    pub message: String,
+}
+
+/// Convert, parse, expiry-check, and optionally cryptographically verify one or more DER or
+/// multi-block PEM X.509 CRL files (e.g., DISA `CRLAutoCache` output) into a canonical PEM
+/// CRL bundle (`/etc/sssd/pki/sssd_auth_crl.pem`).
+pub fn install_crl_bundle(
+    source_path: &Path,
+    dest_crl_pem: &Path,
+    verify_ca_bundle: Option<&Path>,
+    audit: &AuditSink,
+    dry_run: bool,
+) -> Result<CrlInstallResult> {
+    let openssl_bin = resolve_openssl_bin().map_err(|e| {
+        SentinelError::Security(format!(
+            "cannot validate CRL files (/usr/bin/openssl unavailable): {e}"
+        ))
+    })?;
+
+    ensure_not_symlink(source_path)?;
+    ensure_not_symlink(dest_crl_pem)?;
+
+    let src_meta = fs::symlink_metadata(source_path)?;
+    let mut input_files: Vec<PathBuf> = Vec::new();
+    if src_meta.file_type().is_file() {
+        input_files.push(source_path.to_path_buf());
+    } else if src_meta.file_type().is_dir() {
+        for entry in fs::read_dir(source_path)?.flatten() {
+            let p = entry.path();
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if m.file_type().is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|ext| {
+                            matches!(ext.to_ascii_lowercase().as_str(), "crl" | "pem" | "der")
+                        })
+                        .unwrap_or(false)
+                {
+                    input_files.push(p);
+                }
+            }
+        }
+        input_files.sort();
+    } else {
+        audit.record_outcome_safe(
+            "trust.crl_install",
+            AuditPhase::Denied,
+            &source_path.to_string_lossy(),
+            "refused non-regular CRL source path",
+        );
+        return Err(SentinelError::Security(format!(
+            "refusing non-regular CRL source path: {}",
+            source_path.display()
+        )));
+    }
+
+    if input_files.is_empty() {
+        return Err(SentinelError::InvalidInput(format!(
+            "no CRL files (.crl, .pem, .der) found at {}",
+            source_path.display()
+        )));
+    }
+
+    let tmp_stage = PrivateTempDir::new("sentinel-crl-verify")?;
+    let staged_ca: Option<PathBuf> = if let Some(ca_bundle) = verify_ca_bundle {
+        let ca_bytes = read_regular_file_fd_bounded(ca_bundle, MAX_CERT_FILE_BYTES)?;
+        let staged = tmp_stage.path().join("ca_bundle.pem");
+        write_file_atomic(&staged, &ca_bytes, 0o600)?;
+        Some(staged)
+    } else {
+        None
+    };
+
+    let now = now_unix_secs();
+    let mut combined_pem = String::new();
+    let mut warnings = Vec::new();
+    let mut validated_count = 0usize;
+
+    if staged_ca.is_none() {
+        warnings.push(
+            "CRL signature verification was NOT performed (no --verify-ca bundle supplied)."
+                .to_string(),
+        );
+    }
+
+    for file_path in &input_files {
+        let raw = read_regular_file_fd_bounded(file_path, MAX_CRL_FILE_BYTES)?;
+        let der_blocks = extract_all_crl_der_blocks(&raw, file_path)?;
+
+        for (block_idx, der) in der_blocks.into_iter().enumerate() {
+            let (_, crl) = CertificateRevocationList::from_der(&der).map_err(|e| {
+                SentinelError::InvalidInput(format!(
+                    "malformed X.509 CRL block #{} in {}: {e}",
+                    block_idx + 1,
+                    sanitize_terminal(&file_path.to_string_lossy())
+                ))
+            })?;
+
+            let last_upd = crl.last_update().timestamp();
+            if last_upd > now + 300 {
+                let msg = format!(
+                    "CRL block #{} in {} is not yet valid (thisUpdate in future)",
+                    block_idx + 1,
+                    sanitize_terminal(&file_path.to_string_lossy())
+                );
+                audit.record_outcome_safe(
+                    "trust.crl_install",
+                    AuditPhase::Denied,
+                    &dest_crl_pem.to_string_lossy(),
+                    &msg,
+                );
+                return Err(SentinelError::Security(msg));
+            }
+
+            match crl.next_update() {
+                Some(nu) => {
+                    let nu_ts = nu.timestamp();
+                    if nu_ts <= now {
+                        let msg = format!(
+                            "refusing expired CRL block #{} in {} (nextUpdate={} <= now)",
+                            block_idx + 1,
+                            sanitize_terminal(&file_path.to_string_lossy()),
+                            format_unix_rfc3339(nu_ts.max(0) as u64)
+                        );
+                        audit.record_outcome_safe(
+                            "trust.crl_install",
+                            AuditPhase::Denied,
+                            &dest_crl_pem.to_string_lossy(),
+                            &msg,
+                        );
+                        return Err(SentinelError::Security(msg));
+                    }
+                    if nu_ts <= now + 86_400 {
+                        warnings.push(format!(
+                            "{} block #{} expires within 24h ({})",
+                            sanitize_terminal(
+                                file_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("crl")
+                            ),
+                            block_idx + 1,
+                            format_unix_rfc3339(nu_ts as u64)
+                        ));
+                    }
+                }
+                None => {
+                    let msg = format!(
+                        "CRL block #{} in {} missing required nextUpdate field",
+                        block_idx + 1,
+                        sanitize_terminal(&file_path.to_string_lossy())
+                    );
+                    audit.record_outcome_safe(
+                        "trust.crl_install",
+                        AuditPhase::Denied,
+                        &dest_crl_pem.to_string_lossy(),
+                        &msg,
+                    );
+                    return Err(SentinelError::Security(msg));
+                }
+            }
+
+            let pem_crl = der_to_canonical_crl_pem(&der);
+            if let Some(ca_path) = &staged_ca {
+                let staged_crl = tmp_stage.path().join("candidate.crl.pem");
+                write_file_atomic(&staged_crl, pem_crl.as_bytes(), 0o600)?;
+                let verify_out = sanitized_system_command(&openssl_bin)
+                    .args([
+                        "crl",
+                        "-inform",
+                        "PEM",
+                        "-noout",
+                        "-verify",
+                        "-no-CAfile",
+                        "-no-CApath",
+                        "-no-CAstore",
+                        "-CAfile",
+                    ])
+                    .arg(ca_path)
+                    .arg("-in")
+                    .arg(&staged_crl)
+                    .output()?;
+                if !verify_out.status.success() {
+                    let stderr =
+                        sanitize_terminal(String::from_utf8_lossy(&verify_out.stderr).trim());
+                    let msg = format!(
+                        "CRL cryptographic signature verification failed for {} block #{}: {stderr}",
+                        sanitize_terminal(&file_path.to_string_lossy()),
+                        block_idx + 1
+                    );
+                    audit.record_outcome_safe(
+                        "trust.crl_install",
+                        AuditPhase::Denied,
+                        &dest_crl_pem.to_string_lossy(),
+                        &msg,
+                    );
+                    return Err(SentinelError::Security(msg));
+                }
+            }
+
+            if combined_pem.len().saturating_add(pem_crl.len()) > MAX_AGGREGATE_CRL_BYTES {
+                return Err(SentinelError::Security(format!(
+                    "aggregate CRL bundle exceeds {} byte safety cap",
+                    MAX_AGGREGATE_CRL_BYTES
+                )));
+            }
+            combined_pem.push_str(&pem_crl);
+            validated_count += 1;
+        }
+    }
+    drop(tmp_stage);
+
+    let signature_verified = verify_ca_bundle.is_some();
+
+    if dry_run {
+        return Ok(CrlInstallResult {
+            ok: true,
+            dry_run: true,
+            crls_validated: validated_count,
+            signature_verified,
+            output_path: dest_crl_pem.to_string_lossy().to_string(),
+            warnings,
+            message: format!(
+                "dry-run: validated {validated_count} CRL object(s) (signature_verified={signature_verified}) for {}",
+                dest_crl_pem.display()
+            ),
+        });
+    }
+
+    audit.record(
+        "trust.crl_install",
+        AuditPhase::Intent,
+        &dest_crl_pem.to_string_lossy(),
+        &format!(
+            "installing {validated_count} validated CRL(s) (signature_verified={signature_verified})"
+        ),
+    )?;
+
+    if let Err(err) = write_file_atomic(dest_crl_pem, combined_pem.as_bytes(), 0o644) {
+        audit.record_outcome_safe(
+            "trust.crl_install",
+            AuditPhase::Failed,
+            &dest_crl_pem.to_string_lossy(),
+            &err.to_string(),
+        );
+        return Err(err);
+    }
+
+    audit.record(
+        "trust.crl_install",
+        AuditPhase::Completed,
+        &dest_crl_pem.to_string_lossy(),
+        &format!(
+            "installed {validated_count} validated CRL(s) (signature_verified={signature_verified})"
+        ),
+    )?;
+
+    Ok(CrlInstallResult {
+        ok: true,
+        dry_run: false,
+        crls_validated: validated_count,
+        signature_verified,
+        output_path: dest_crl_pem.to_string_lossy().to_string(),
+        warnings,
+        message: format!(
+            "installed {validated_count} validated CRL object(s) (signature_verified={signature_verified}) to {}",
+            dest_crl_pem.display()
+        ),
+    })
+}
+
+fn extract_all_crl_der_blocks(raw: &[u8], file_path: &Path) -> Result<Vec<Vec<u8>>> {
+    let fname = sanitize_terminal(&file_path.to_string_lossy());
+    let looks_pem = raw
+        .windows(b"-----BEGIN ".len())
+        .any(|w| w == b"-----BEGIN ");
+    if looks_pem {
+        let mut ders = Vec::new();
+        for pem_res in Pem::iter_from_buffer(raw) {
+            let pem = pem_res.map_err(|e| {
+                SentinelError::InvalidInput(format!("malformed PEM CRL block in {fname}: {e}"))
+            })?;
+            if pem.label == "X509 CRL" || pem.label == "CRL" {
+                ders.push(pem.contents);
+            } else {
+                return Err(SentinelError::InvalidInput(format!(
+                    "unexpected PEM block '{}' in CRL file {fname}",
+                    sanitize_terminal(&pem.label)
+                )));
+            }
+        }
+        if ders.is_empty() {
+            return Err(SentinelError::InvalidInput(format!(
+                "no X509 CRL blocks found in PEM file {fname}"
+            )));
+        }
+        return Ok(ders);
+    }
+
+    if raw.first() == Some(&0x30) {
+        Ok(vec![raw.to_vec()])
+    } else {
+        Err(SentinelError::InvalidInput(format!(
+            "file {fname} is not a valid DER or PEM X.509 CRL"
+        )))
+    }
+}
+
+fn der_to_canonical_crl_pem(der: &[u8]) -> String {
+    let cert_pem = der_to_canonical_pem(der);
+    cert_pem
+        .replacen("-----BEGIN CERTIFICATE-----", "-----BEGIN X509 CRL-----", 1)
+        .replacen("-----END CERTIFICATE-----", "-----END X509 CRL-----", 1)
 }
 
 fn run_trust_refresh(platform: &PlatformInfo) -> Result<()> {
@@ -1595,5 +1914,129 @@ mod tests {
         let f2 = unique_cert_filename("DOD ID CA-70", "9988776655443322", &mut used);
         assert_ne!(f1, f2);
         assert!(f2.ends_with("_99887766"));
+    }
+
+    #[test]
+    fn validates_and_installs_der_and_pem_crl_bundle_with_signature_verification() {
+        let tmp = PrivateTempDir::new("sentinel-crl-test").unwrap();
+        let openssl = resolve_openssl_bin().unwrap();
+
+        let ca_key = tmp.path().join("ca.key");
+        let ca_crt = tmp.path().join("ca.crt");
+        let idx = tmp.path().join("index.txt");
+        let crl_num = tmp.path().join("crlnumber");
+        let ca_cnf = tmp.path().join("ca.cnf");
+        let crl_pem = tmp.path().join("test.pem");
+        let crl_der = tmp.path().join("test.crl");
+
+        fs::write(&idx, "").unwrap();
+        fs::write(&crl_num, "01\n").unwrap();
+        let cnf_text = format!(
+            "[ca]\ndefault_ca = CA_default\n[CA_default]\ndatabase = {}\ncrlnumber = {}\ndefault_md = sha256\ndefault_crl_days = 7\n",
+            idx.display(),
+            crl_num.display()
+        );
+        fs::write(&ca_cnf, cnf_text).unwrap();
+
+        let mk_ca = sanitized_system_command(&openssl)
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+            ])
+            .arg(&ca_key)
+            .arg("-out")
+            .arg(&ca_crt)
+            .args(["-days", "30", "-subj", "/CN=Sentinel Test CRL CA"])
+            .output()
+            .unwrap();
+        assert!(mk_ca.status.success());
+
+        let mk_crl = sanitized_system_command(&openssl)
+            .args(["ca", "-config"])
+            .arg(&ca_cnf)
+            .arg("-gencrl")
+            .arg("-keyfile")
+            .arg(&ca_key)
+            .arg("-cert")
+            .arg(&ca_crt)
+            .arg("-out")
+            .arg(&crl_pem)
+            .output()
+            .unwrap();
+        assert!(mk_crl.status.success());
+
+        let to_der = sanitized_system_command(&openssl)
+            .args(["crl", "-inform", "PEM", "-outform", "DER", "-in"])
+            .arg(&crl_pem)
+            .arg("-out")
+            .arg(&crl_der)
+            .output()
+            .unwrap();
+        assert!(to_der.status.success());
+
+        let out_crl = tmp.path().join("sssd_auth_crl.pem");
+        let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+        let res = install_crl_bundle(&crl_der, &out_crl, Some(&ca_crt), &audit, false).unwrap();
+        assert!(res.ok);
+        assert_eq!(res.crls_validated, 1);
+        assert!(res.signature_verified);
+        assert!(
+            fs::read_to_string(&out_crl)
+                .unwrap()
+                .contains("-----BEGIN X509 CRL-----")
+        );
+
+        // Multi-CRL PEM bundle must validate and emit ALL CRL blocks (no silent truncation).
+        let single_pem = fs::read_to_string(&crl_pem).unwrap();
+        let multi_pem_path = tmp.path().join("multi.pem");
+        fs::write(&multi_pem_path, format!("{single_pem}\n{single_pem}")).unwrap();
+        let multi_out = tmp.path().join("sssd_multi_crl.pem");
+        let multi_res =
+            install_crl_bundle(&multi_pem_path, &multi_out, Some(&ca_crt), &audit, false).unwrap();
+        assert!(multi_res.ok);
+        assert_eq!(multi_res.crls_validated, 2);
+        assert!(multi_res.signature_verified);
+        assert_eq!(
+            fs::read_to_string(&multi_out)
+                .unwrap()
+                .matches("-----BEGIN X509 CRL-----")
+                .count(),
+            2
+        );
+
+        // Wrong signing CA must fail cryptographic verification and record Denied.
+        let other_key = tmp.path().join("other.key");
+        let other_crt = tmp.path().join("other.crt");
+        let mk_other = sanitized_system_command(&openssl)
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+            ])
+            .arg(&other_key)
+            .arg("-out")
+            .arg(&other_crt)
+            .args(["-days", "30", "-subj", "/CN=Sentinel Unrelated CA"])
+            .output()
+            .unwrap();
+        assert!(mk_other.status.success());
+        assert!(install_crl_bundle(&crl_der, &out_crl, Some(&other_crt), &audit, true).is_err());
+
+        // Corrupt CRL file must be rejected.
+        let bad_crl = tmp.path().join("corrupt.crl");
+        fs::write(&bad_crl, b"not a valid crl").unwrap();
+        assert!(install_crl_bundle(&bad_crl, &out_crl, None, &audit, true).is_err());
+        assert!(audit.verify_chain().unwrap().valid);
     }
 }

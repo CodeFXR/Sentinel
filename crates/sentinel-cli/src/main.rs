@@ -10,14 +10,20 @@ use sentinel_core::card::{
     read_pin_from_tty,
 };
 use sentinel_core::doctor::{CheckStatus, run_doctor};
+use sentinel_core::host::{
+    HostActionResult, HostAuthMode, HostConfigureOptions, OcspPolicy, OcspPolicyOptions,
+    PamEnforcement, configure_host_logon, configure_polkit_pcsc, disable_cockpit_cac,
+    enable_cockpit_cac, rollback_host_logon, rollback_polkit_pcsc, set_host_ocsp_policy,
+};
 use sentinel_core::platform::{PathLayout, PlatformInfo, detect_platform};
 use sentinel_core::security::constant_time_eq;
 use sentinel_core::ssh::{
-    SshKeyMode, disable_remote_sudo, enable_remote_sudo, export_ssh_public_keys, init_ssh_client,
-    init_ssh_server,
+    RemoteSudoBackend, SshKeyMode, disable_remote_sudo, enable_remote_sudo_with_backend,
+    export_ssh_public_keys, init_ssh_client, init_ssh_server,
 };
 use sentinel_core::trust::{
-    import_pkcs7_bundle, inspect_pki_bundle, install_system_trust, rollback_system_trust,
+    import_pkcs7_bundle, inspect_pki_bundle, install_crl_bundle, install_system_trust,
+    rollback_system_trust,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -77,6 +83,9 @@ fn parse_args(
                     if inline_val.is_empty() {
                         return Err(format!("flag '{flag_name}' requires a non-empty value"));
                     }
+                    if parsed.values.contains_key(flag_name) {
+                        return Err(format!("duplicate option '{flag_name}'"));
+                    }
                     parsed
                         .values
                         .insert(flag_name.to_string(), inline_val.to_string());
@@ -97,8 +106,11 @@ fn parse_args(
                 };
                 if next.starts_with('-') {
                     return Err(format!(
-                        "flag '{tok}' requires a value (got option '{next}'; use '{tok}=<val>' or '--' if intentional)"
+                        "flag '{tok}' requires a value (got option '{next}'; use '{tok}=<val>' if intentional)"
                     ));
+                }
+                if parsed.values.contains_key(tok.as_str()) {
+                    return Err(format!("duplicate option '{tok}'"));
                 }
                 parsed.values.insert(tok.clone(), next.clone());
                 idx += 2;
@@ -123,6 +135,12 @@ fn parse_args(
     Ok(parsed)
 }
 
+fn wants_help(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "-h" || a == "--help")
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.is_empty() {
@@ -130,10 +148,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Detect `--json` anywhere on the command line so even usage errors honor JSON output.
-    let json_output = raw_args.iter().any(|a| a == "--json");
+    let json_output = raw_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--json");
 
-    // Extract top-level command even if global options (`--json`, `--pki-dir`, `--audit-path`) precede it.
     let mut cmd_idx: Option<usize> = None;
     let mut i = 0usize;
     while i < raw_args.len() {
@@ -154,10 +173,33 @@ fn main() -> ExitCode {
             continue;
         }
         if a == "--pki-dir" || a == "--audit-path" {
+            let Some(next) = raw_args.get(i + 1) else {
+                return print_usage_error(
+                    json_output,
+                    &format!("global option '{a}' requires a value"),
+                );
+            };
+            if next.starts_with('-') {
+                return print_usage_error(
+                    json_output,
+                    &format!(
+                        "global option '{a}' requires a value (got option '{next}'; use '{a}=<val>' if intentional)"
+                    ),
+                );
+            }
             i += 2;
             continue;
         }
         if a.starts_with("--pki-dir=") || a.starts_with("--audit-path=") {
+            if a.ends_with('=') {
+                return print_usage_error(
+                    json_output,
+                    &format!(
+                        "global option '{}' requires a non-empty value",
+                        a.trim_end_matches('=')
+                    ),
+                );
+            }
             i += 1;
             continue;
         }
@@ -169,12 +211,13 @@ fn main() -> ExitCode {
     }
 
     let Some(ci) = cmd_idx else {
-        print_help();
-        return ExitCode::SUCCESS;
+        return print_usage_error(
+            json_output,
+            "missing command. Run 'sentinel --help' for usage.",
+        );
     };
 
     let cmd = raw_args[ci].clone();
-    // Preserve any global flags placed before `cmd` together with args after `cmd`.
     let mut rest = Vec::with_capacity(raw_args.len() - 1);
     rest.extend_from_slice(&raw_args[..ci]);
     rest.extend_from_slice(&raw_args[ci + 1..]);
@@ -186,19 +229,20 @@ fn main() -> ExitCode {
         "trust" => cmd_trust(&rest, json_output),
         "card" => cmd_card(&rest, json_output),
         "ssh" => cmd_ssh(&rest, json_output),
-        "host" | "desktop" => {
+        "host" => cmd_host(&rest, json_output),
+        "desktop" => {
             if json_output {
                 println!(
                     "{}",
                     serde_json::json!({
                         "ok": false,
                         "command": cmd,
-                        "status": "scheduled_phase_2_3",
-                        "message": format!("subcommand '{cmd}' is scheduled for Phase 2-3")
+                        "status": "scheduled_phase_3",
+                        "message": "subcommand 'desktop' is scheduled for Phase 3"
                     })
                 );
             } else {
-                eprintln!("sentinel: subcommand '{cmd}' is scheduled for Phase 2-3.");
+                eprintln!("sentinel: subcommand 'desktop' is scheduled for Phase 3.");
             }
             ExitCode::from(2)
         }
@@ -255,6 +299,10 @@ fn print_usage_error(json_output: bool, msg: &str) -> ExitCode {
 }
 
 fn cmd_status(args: &[String], json_output: bool) -> ExitCode {
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
     let parsed = match parse_args(args, &["--json"], &["--pki-dir", "--audit-path"], 0) {
         Ok(p) => p,
         Err(e) => return print_usage_error(json_output, &e),
@@ -328,6 +376,10 @@ fn cmd_status(args: &[String], json_output: bool) -> ExitCode {
 }
 
 fn cmd_doctor(args: &[String], json_output: bool) -> ExitCode {
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
     let parsed = match parse_args(args, &["--json"], &["--pki-dir", "--audit-path"], 0) {
         Ok(p) => p,
         Err(e) => return print_usage_error(json_output, &e),
@@ -374,6 +426,10 @@ fn cmd_doctor(args: &[String], json_output: bool) -> ExitCode {
 }
 
 fn cmd_audit(args: &[String], json_output: bool) -> ExitCode {
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
     let parsed = match parse_args(args, &["--json"], &["--pki-dir", "--audit-path"], 1) {
         Ok(p) => p,
         Err(e) => return print_usage_error(json_output, &e),
@@ -421,7 +477,7 @@ fn cmd_audit(args: &[String], json_output: bool) -> ExitCode {
     }
 }
 
-fn extract_subcommand(args: &[String]) -> Option<(String, Vec<String>)> {
+fn extract_subcommand(args: &[String]) -> std::result::Result<(String, Vec<String>), String> {
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
@@ -437,10 +493,29 @@ fn extract_subcommand(args: &[String]) -> Option<(String, Vec<String>)> {
                     | "--reader"
                     | "--format"
                     | "--mode"
+                    | "--backend"
                     | "--host"
                     | "--user"
                     | "--pkcs11-lib"
+                    | "--output"
+                    | "--verify-ca"
+                    | "--domain"
+                    | "--edipi"
+                    | "--ocsp-policy"
+                    | "--policy"
+                    | "--crl-file"
+                    | "--p11-uri"
+                    | "--p11-timeout"
+                    | "--group"
             ) {
+                let Some(next) = args.get(i + 1) else {
+                    return Err(format!("flag '{a}' requires a value"));
+                };
+                if next.starts_with('-') {
+                    return Err(format!(
+                        "flag '{a}' requires a value (got option '{next}'; use '{a}=<val>' if intentional)"
+                    ));
+                }
                 i += 2;
             } else {
                 i += 1;
@@ -451,17 +526,27 @@ fn extract_subcommand(args: &[String]) -> Option<(String, Vec<String>)> {
         let mut rest = Vec::with_capacity(args.len() - 1);
         rest.extend_from_slice(&args[..i]);
         rest.extend_from_slice(&args[i + 1..]);
-        return Some((sub, rest));
+        return Ok((sub, rest));
     }
-    None
+    Err("missing subcommand".to_string())
 }
 
 fn cmd_trust(args: &[String], json_output: bool) -> ExitCode {
-    let Some((sub, rest)) = extract_subcommand(args) else {
-        return print_usage_error(
-            json_output,
-            "trust: expected 'status', 'verify', 'install', 'rollback', or 'import'",
-        );
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    let (sub, rest) = match extract_subcommand(args) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = if e == "missing subcommand" {
+                "trust: expected 'status', 'verify', 'install', 'rollback', 'import', or 'crl-install'"
+                    .to_string()
+            } else {
+                format!("trust: {e}")
+            };
+            return print_usage_error(json_output, &msg);
+        }
     };
 
     let parsed = match sub.as_str() {
@@ -487,6 +572,12 @@ fn cmd_trust(args: &[String], json_output: bool) -> ExitCode {
             &rest,
             &["--json", "--dry-run", "--plan"],
             &["--pki-dir", "--audit-path", "--profile"],
+            1,
+        ),
+        "crl-install" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan", "--allow-unverified"],
+            &["--pki-dir", "--audit-path", "--output", "--verify-ca"],
             1,
         ),
         other => {
@@ -635,16 +726,79 @@ fn cmd_trust(args: &[String], json_output: bool) -> ExitCode {
                 Err(e) => print_error(json_output, &e),
             }
         }
+        "crl-install" => {
+            let Some(src_arg) = parsed.positionals.first() else {
+                return print_usage_error(
+                    json_output,
+                    "trust crl-install: missing path to CRL file or directory",
+                );
+            };
+            if parsed.val("--verify-ca").is_some() && parsed.has("--allow-unverified") {
+                return print_usage_error(
+                    json_output,
+                    "trust crl-install: cannot combine --verify-ca with --allow-unverified",
+                );
+            }
+            let dest = parsed
+                .val("--output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.sssd_crl_file.clone());
+            let verify_ca_buf: Option<PathBuf> = if let Some(ca) = parsed.val("--verify-ca") {
+                Some(PathBuf::from(ca))
+            } else if parsed.has("--allow-unverified") {
+                None
+            } else if paths.sssd_ca_db.is_file() {
+                Some(paths.sssd_ca_db.clone())
+            } else {
+                return print_usage_error(
+                    json_output,
+                    &format!(
+                        "trust crl-install: refusing unverified CRL install because {} does not exist (pass --verify-ca <ca.pem> or --allow-unverified)",
+                        paths.sssd_ca_db.display()
+                    ),
+                );
+            };
+            match install_crl_bundle(
+                Path::new(src_arg),
+                &dest,
+                verify_ca_buf.as_deref(),
+                &audit,
+                dry_run,
+            ) {
+                Ok(res) => {
+                    if json_output {
+                        print_json(&res)
+                    } else {
+                        println!("{}", res.message);
+                        for w in &res.warnings {
+                            eprintln!("  WARNING: {w}");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => print_error(json_output, &e),
+            }
+        }
         _ => ExitCode::from(2),
     }
 }
 
 fn cmd_card(args: &[String], json_output: bool) -> ExitCode {
-    let Some((sub, rest)) = extract_subcommand(args) else {
-        return print_usage_error(
-            json_output,
-            "card: expected 'readers', 'info', 'export', 'pin-status', or 'pin-change'",
-        );
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    let (sub, rest) = match extract_subcommand(args) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = if e == "missing subcommand" {
+                "card: expected 'readers', 'info', 'export', 'pin-status', or 'pin-change'"
+                    .to_string()
+            } else {
+                format!("card: {e}")
+            };
+            return print_usage_error(json_output, &msg);
+        }
     };
 
     let parsed = match sub.as_str() {
@@ -863,11 +1017,21 @@ fn cmd_card(args: &[String], json_output: bool) -> ExitCode {
 }
 
 fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
-    let Some((sub, rest)) = extract_subcommand(args) else {
-        return print_usage_error(
-            json_output,
-            "ssh: expected 'export-key', 'init-client', 'init-server', 'enable-remote-sudo', or 'disable-remote-sudo'",
-        );
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    let (sub, rest) = match extract_subcommand(args) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = if e == "missing subcommand" {
+                "ssh: expected 'export-key', 'init-client', 'init-server', 'enable-remote-sudo', or 'disable-remote-sudo'"
+                    .to_string()
+            } else {
+                format!("ssh: {e}")
+            };
+            return print_usage_error(json_output, &msg);
+        }
     };
 
     let parsed = match sub.as_str() {
@@ -898,7 +1062,7 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
         "enable-remote-sudo" => parse_args(
             &rest,
             &["--json", "--dry-run", "--plan"],
-            &["--pki-dir", "--audit-path", "--mode"],
+            &["--pki-dir", "--audit-path", "--mode", "--backend"],
             0,
         ),
         "disable-remote-sudo" => parse_args(
@@ -926,6 +1090,19 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
             return print_usage_error(
                 json_output,
                 &format!("ssh: invalid --mode '{bad}' (expected 'sssd' or 'local-keys')"),
+            );
+        }
+    };
+    let backend = match parsed.val("--backend").unwrap_or("auto") {
+        "auto" => RemoteSudoBackend::Auto,
+        "pam-ssh-agent-auth" => RemoteSudoBackend::PamSshAgentAuth,
+        "pam-rssh" => RemoteSudoBackend::PamRssh,
+        bad => {
+            return print_usage_error(
+                json_output,
+                &format!(
+                    "ssh: invalid --backend '{bad}' (expected 'auto', 'pam-ssh-agent-auth', or 'pam-rssh')"
+                ),
             );
         }
     };
@@ -975,7 +1152,15 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
         }
         "enable-remote-sudo" => {
             let pam_sudo = Path::new("/etc/pam.d/sudo");
-            match enable_remote_sudo(mode, &paths.sudoers_dropin, pam_sudo, &audit, dry_run, true) {
+            match enable_remote_sudo_with_backend(
+                mode,
+                backend,
+                &paths.sudoers_dropin,
+                pam_sudo,
+                &audit,
+                dry_run,
+                true,
+            ) {
                 Ok(res) => print_ssh_result(&res, json_output),
                 Err(e) => print_error(json_output, &e),
             }
@@ -984,6 +1169,305 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
             let pam_sudo = Path::new("/etc/pam.d/sudo");
             match disable_remote_sudo(&paths.sudoers_dropin, pam_sudo, &audit, dry_run) {
                 Ok(res) => print_ssh_result(&res, json_output),
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        _ => ExitCode::from(2),
+    }
+}
+
+fn parse_ocsp_policy(val: &str) -> std::result::Result<OcspPolicy, String> {
+    match val {
+        "strict" => Ok(OcspPolicy::Strict),
+        "soft-ocsp" => Ok(OcspPolicy::SoftOcsp),
+        "crl-only" => Ok(OcspPolicy::CrlOnly),
+        "disabled" => Ok(OcspPolicy::Disabled),
+        other => Err(format!(
+            "invalid OCSP policy '{other}' (expected 'strict', 'soft-ocsp', 'crl-only', or 'disabled')"
+        )),
+    }
+}
+
+fn cmd_host(args: &[String], json_output: bool) -> ExitCode {
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    let (sub, rest) = match extract_subcommand(args) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = if e == "missing subcommand" {
+                "host: expected 'configure', 'rollback', 'ocsp-policy', 'enable-cockpit-cac', 'disable-cockpit-cac', 'polkit-pcsc', or 'polkit-pcsc-rollback'"
+                    .to_string()
+            } else {
+                format!("host: {e}")
+            };
+            return print_usage_error(json_output, &msg);
+        }
+    };
+
+    let parsed = match sub.as_str() {
+        "configure" => parse_args(
+            &rest,
+            &[
+                "--json",
+                "--dry-run",
+                "--plan",
+                "--require-smartcard",
+                "--allow-sddm",
+                "--skip-preflight",
+                "--no-restart",
+            ],
+            &[
+                "--pki-dir",
+                "--audit-path",
+                "--mode",
+                "--domain",
+                "--user",
+                "--edipi",
+                "--ocsp-policy",
+                "--crl-file",
+                "--p11-uri",
+                "--p11-timeout",
+            ],
+            0,
+        ),
+        "rollback" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan", "--no-restart"],
+            &["--pki-dir", "--audit-path"],
+            0,
+        ),
+        "ocsp-policy" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan", "--no-restart"],
+            &[
+                "--pki-dir",
+                "--audit-path",
+                "--policy",
+                "--crl-file",
+                "--p11-timeout",
+            ],
+            0,
+        ),
+        "enable-cockpit-cac" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan", "--disable-passwords"],
+            &["--pki-dir", "--audit-path"],
+            0,
+        ),
+        "disable-cockpit-cac" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan", "--restore-passwords"],
+            &["--pki-dir", "--audit-path"],
+            0,
+        ),
+        "polkit-pcsc" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan"],
+            &["--pki-dir", "--audit-path", "--group"],
+            0,
+        ),
+        "polkit-pcsc-rollback" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan"],
+            &["--pki-dir", "--audit-path"],
+            0,
+        ),
+        other => {
+            return print_usage_error(json_output, &format!("host: unknown action '{other}'"));
+        }
+    };
+    let parsed = match parsed {
+        Ok(p) => p,
+        Err(e) => return print_usage_error(json_output, &e),
+    };
+
+    let dry_run = parsed.has("--dry-run") || parsed.has("--plan");
+    let no_restart = parsed.has("--no-restart");
+    let paths = resolve_paths(&parsed);
+    let platform = detect_platform();
+    let audit = AuditSink::new(paths.audit_log.clone());
+
+    match sub.as_str() {
+        "configure" => {
+            let mode = match parsed.val("--mode") {
+                Some("ad") => HostAuthMode::Ad,
+                Some("idm") => HostAuthMode::Idm,
+                Some("local") => HostAuthMode::Local,
+                Some(bad) => {
+                    return print_usage_error(
+                        json_output,
+                        &format!(
+                            "host configure: invalid --mode '{bad}' (expected 'ad', 'idm', or 'local')"
+                        ),
+                    );
+                }
+                None => {
+                    return print_usage_error(
+                        json_output,
+                        "host configure: --mode ad|idm|local is required",
+                    );
+                }
+            };
+            if mode == HostAuthMode::Local && parsed.val("--domain").is_some() {
+                return print_usage_error(
+                    json_output,
+                    "host configure: --domain is not valid with --mode local",
+                );
+            }
+            if matches!(mode, HostAuthMode::Ad | HostAuthMode::Idm)
+                && (parsed.val("--user").is_some() || parsed.val("--edipi").is_some())
+            {
+                return print_usage_error(
+                    json_output,
+                    "host configure: --user and --edipi are only valid with --mode local",
+                );
+            }
+            let ocsp_policy =
+                match parse_ocsp_policy(parsed.val("--ocsp-policy").unwrap_or("soft-ocsp")) {
+                    Ok(p) => p,
+                    Err(e) => return print_usage_error(json_output, &e),
+                };
+            if ocsp_policy != OcspPolicy::CrlOnly && parsed.val("--crl-file").is_some() {
+                return print_usage_error(
+                    json_output,
+                    "host configure: --crl-file is only valid with --ocsp-policy crl-only",
+                );
+            }
+            let timeout = match parsed.val("--p11-timeout") {
+                Some(t) => match t.parse::<u32>() {
+                    Ok(v) if (5..=120).contains(&v) => v,
+                    _ => {
+                        return print_usage_error(
+                            json_output,
+                            "host configure: --p11-timeout must be an integer between 5 and 120",
+                        );
+                    }
+                },
+                None => 30,
+            };
+            let crl_file = parsed
+                .val("--crl-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.sssd_crl_file.clone());
+            let opts = HostConfigureOptions {
+                mode,
+                domain: parsed.val("--domain").map(str::to_string),
+                local_user: parsed.val("--user").map(str::to_string),
+                edipi: parsed.val("--edipi").map(str::to_string),
+                ocsp_policy,
+                crl_file,
+                sssd_ca_db: paths.sssd_ca_db.clone(),
+                p11_uri: parsed.val("--p11-uri").map(str::to_string),
+                enforcement: if parsed.has("--require-smartcard") {
+                    PamEnforcement::Required
+                } else {
+                    PamEnforcement::Optional
+                },
+                allow_sddm: parsed.has("--allow-sddm"),
+                p11_timeout_secs: timeout,
+                skip_preflight: parsed.has("--skip-preflight"),
+                no_restart,
+                dry_run,
+            };
+            match configure_host_logon(&opts, &platform, &paths.sssd_dropin, &audit, true) {
+                Ok(res) => print_host_result(&res, json_output),
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        "rollback" => {
+            match rollback_host_logon(
+                &platform,
+                &paths.sssd_dropin,
+                &audit,
+                dry_run,
+                no_restart,
+                true,
+            ) {
+                Ok(res) => print_host_result(&res, json_output),
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        "ocsp-policy" => {
+            let Some(pol_str) = parsed.val("--policy") else {
+                return print_usage_error(
+                    json_output,
+                    "host ocsp-policy: --policy strict|soft-ocsp|crl-only|disabled is required",
+                );
+            };
+            let policy = match parse_ocsp_policy(pol_str) {
+                Ok(p) => p,
+                Err(e) => return print_usage_error(json_output, &e),
+            };
+            if policy != OcspPolicy::CrlOnly && parsed.val("--crl-file").is_some() {
+                return print_usage_error(
+                    json_output,
+                    "host ocsp-policy: --crl-file is only valid with --policy crl-only",
+                );
+            }
+            let timeout = match parsed.val("--p11-timeout") {
+                Some(t) => match t.parse::<u32>() {
+                    Ok(v) if (5..=120).contains(&v) => Some(v),
+                    _ => {
+                        return print_usage_error(
+                            json_output,
+                            "host ocsp-policy: --p11-timeout must be an integer between 5 and 120",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let crl_file = parsed
+                .val("--crl-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.sssd_crl_file.clone());
+            match set_host_ocsp_policy(
+                &OcspPolicyOptions {
+                    policy,
+                    crl_file,
+                    timeout_secs: timeout,
+                    dry_run,
+                    no_restart,
+                },
+                &paths.sssd_dropin,
+                &audit,
+                true,
+            ) {
+                Ok(res) => print_host_result(&res, json_output),
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        "enable-cockpit-cac" => {
+            let disable_pw = parsed.has("--disable-passwords");
+            match enable_cockpit_cac(&paths.cockpit_conf, disable_pw, &audit, dry_run, true) {
+                Ok(res) => print_host_result(&res, json_output),
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        "disable-cockpit-cac" => {
+            let restore_passwords = parsed.has("--restore-passwords");
+            match disable_cockpit_cac(
+                &paths.cockpit_conf,
+                restore_passwords,
+                &audit,
+                dry_run,
+                true,
+            ) {
+                Ok(res) => print_host_result(&res, json_output),
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        "polkit-pcsc" => {
+            let group = parsed.val("--group");
+            match configure_polkit_pcsc(&paths.polkit_pcsc_rules, group, &audit, dry_run) {
+                Ok(res) => print_host_result(&res, json_output),
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        "polkit-pcsc-rollback" => {
+            match rollback_polkit_pcsc(&paths.polkit_pcsc_rules, &audit, dry_run) {
+                Ok(res) => print_host_result(&res, json_output),
                 Err(e) => print_error(json_output, &e),
             }
         }
@@ -1006,6 +1490,21 @@ fn print_ssh_result(res: &sentinel_core::ssh::SshActionResult, json_output: bool
     }
 }
 
+fn print_host_result(res: &HostActionResult, json_output: bool) -> ExitCode {
+    if json_output {
+        print_json(res)
+    } else {
+        println!("{}", res.message);
+        for w in &res.warnings {
+            eprintln!("  WARNING: {w}");
+        }
+        for s in &res.next_steps {
+            println!("  NEXT: {s}");
+        }
+        ExitCode::SUCCESS
+    }
+}
+
 fn print_help() {
     println!(
         "Sentinel {VERSION} (AGPL-3.0) - DoD CAC/PIV Enterprise Tooling for Linux\n\
@@ -1013,14 +1512,15 @@ fn print_help() {
          USAGE:\n\
            sentinel <COMMAND> [SUBCOMMAND] [OPTIONS]\n\
          \n\
-         PHASE 1 COMMANDS (ACTIVE):\n\
+         ACTIVE COMMANDS (Phase 1 & Phase 2):\n\
            status                     Show platform, FIPS posture, FHS paths, and audit status\n\
-           doctor                     Audit pcscd, Polkit, OpenSC CVEs, PKI, SSH, SSSD, and audit log\n\
+           doctor                     14-check host audit (PKI, pcscd, Polkit, OpenSC, SSH, SSSD, Cockpit, audit)\n\
            audit status|verify        Verify Dread Ledger hash-chained security audit integrity\n\
            trust status|verify        Inspect DoD PKI bundle validity and upcoming CA expirations\n\
            trust install              Install DoD Root CAs into OS trust store (--sssd-ca-db, --dry-run)\n\
            trust rollback             Remove Sentinel-owned OS trust anchors and refresh trust store\n\
            trust import <bundle>      Import a DISA .p7b or .pem bundle (--profile <name>, --dry-run)\n\
+           trust crl-install <path>   Validate and install offline/air-gapped CRLs (--output, --verify-ca, --allow-unverified)\n\
            card readers               List all connected PC/SC readers (no YubiKey shadowing)\n\
            card info                  Inspect CHUID/GUID/FASC-N, PIN retries, and PIV + retired certs\n\
            card export [dir]          Export card certificates (--format pem|der, --force)\n\
@@ -1029,11 +1529,17 @@ fn print_help() {
            ssh export-key             Export OpenSSH public keys from inserted CAC via PKCS#11\n\
            ssh init-client            Write host-scoped ~/.ssh/config.d CAC config (--host, --remote-sudo)\n\
            ssh init-server            Write sshd -t/-T validated /etc/ssh/sshd_config.d/05-sentinel-cac.conf\n\
-           ssh enable-remote-sudo     Configure visudo-checked sudoers + hardened pam_ssh_agent_auth\n\
+           ssh enable-remote-sudo     Configure visudo-checked sudoers + pam_ssh_agent_auth or pam_rssh (--backend)\n\
            ssh disable-remote-sudo    Symmetrically revert Sentinel remote sudo drop-in and PAM block\n\
+           host configure             Configure AD/IdM/local SSSD + PAM logon with auto-rollback (--mode, --no-restart)\n\
+           host rollback              Symmetrically remove Sentinel SSSD drop-in and PAM smart card features (--no-restart)\n\
+           host ocsp-policy           Tune SSSD OCSP/CRL revocation policy (--policy strict|soft-ocsp|crl-only|disabled)\n\
+           host enable-cockpit-cac    Enable Cockpit web console ClientCertAuthentication (--disable-passwords)\n\
+           host disable-cockpit-cac   Remove Sentinel Cockpit CAC settings cleanly (--restore-passwords)\n\
+           host polkit-pcsc           Install scoped Polkit PC/SC access rule (--group <group>)\n\
+           host polkit-pcsc-rollback  Remove Sentinel Polkit PC/SC access rule\n\
          \n\
-         SCHEDULED COMMANDS (Phase 2-3):\n\
-           host                       AD/IdM/local SSSD and PAM smart card logon with auto-rollback\n\
+         SCHEDULED COMMANDS (Phase 3):\n\
            desktop                    Browser, Omnissa Horizon Client, and lock-on-removal setup\n\
          \n\
          GLOBAL OPTIONS:\n\

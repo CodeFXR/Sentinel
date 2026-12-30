@@ -24,19 +24,20 @@
 use crate::audit::{AuditPhase, AuditSink};
 use crate::error::{Result, SentinelError};
 use crate::security::{
-    PrivateTempDir, ensure_not_symlink, read_regular_file_fd_bounded, resolve_system_binary,
-    sanitize_terminal, sanitized_system_command, validate_trusted_system_library,
-    write_file_atomic,
+    PrivateTempDir, ensure_not_symlink, read_regular_file_fd_bounded, remove_file_pinned,
+    resolve_system_binary, sanitize_terminal, sanitized_system_command,
+    validate_trusted_system_library, verify_root_owned_dir_and_ancestors, write_file_atomic,
 };
 use serde::Serialize;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const PAM_MARKER_START: &str = "# BEGIN SENTINEL REMOTE SUDO CAC";
 const PAM_MARKER_END: &str = "# END SENTINEL REMOTE SUDO CAC";
 const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Server key-lookup backend for SSH and `pam_ssh_agent_auth`.
+/// Server key-lookup backend for SSH and remote `sudo` PAM modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SshKeyMode {
@@ -44,6 +45,18 @@ pub enum SshKeyMode {
     Sssd,
     /// Standalone server using root-owned `/etc/ssh/authorized_keys/%u` (never user-writable `~`).
     LocalKeys,
+}
+
+/// Remote `sudo` PAM authentication module backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSudoBackend {
+    /// Automatically pick `pam_ssh_agent_auth` on RHEL 9 / Ubuntu / Debian, or `pam_rssh` on RHEL 10 / Fedora 42+.
+    Auto,
+    /// Classic `pam_ssh_agent_auth.so` (supports both `Sssd` `authorized_keys_command` and `LocalKeys`).
+    PamSshAgentAuth,
+    /// Modern Rust `pam_rssh.so` / `libpam_rssh.so` for RHEL 10 / Fedora 42+ (uses root-owned `auth_key_file`).
+    PamRssh,
 }
 
 /// Exported SSH public keys from a PKCS#11 smart card.
@@ -416,10 +429,10 @@ pub fn init_ssh_server(
 ) -> Result<SshActionResult> {
     if mode == SshKeyMode::Sssd
         && validate_with_sshd
-        && !Path::new("/usr/bin/sss_ssh_authorizedkeys").is_file()
+        && resolve_system_binary(&["/usr/bin/sss_ssh_authorizedkeys"]).is_err()
     {
         return Err(SentinelError::InvalidInput(
-            "/usr/bin/sss_ssh_authorizedkeys not found; install sssd-common/sssd-tools or use --mode local-keys".to_string(),
+            "/usr/bin/sss_ssh_authorizedkeys not found or untrusted; install sssd-common/sssd-tools or use --mode local-keys".to_string(),
         ));
     }
 
@@ -455,7 +468,8 @@ pub fn init_ssh_server(
                 sshd_dropin_path.display()
             )));
         }
-        Err(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(SentinelError::Io(e)),
     };
 
     audit.record(
@@ -562,16 +576,78 @@ pub fn init_ssh_server(
     })
 }
 
-/// Discover `pam_ssh_agent_auth.so` on RHEL or Debian/Ubuntu systems.
+/// Discover a trusted root-owned `pam_ssh_agent_auth.so` on RHEL 9 or Debian/Ubuntu systems.
 pub fn find_pam_ssh_agent_auth_so() -> Option<PathBuf> {
     const CANDIDATES: &[&str] = &[
         "/usr/lib64/security/pam_ssh_agent_auth.so",
+        "/usr/lib/security/pam_ssh_agent_auth.so",
         "/usr/lib/x86_64-linux-gnu/security/pam_ssh_agent_auth.so",
         "/usr/lib/aarch64-linux-gnu/security/pam_ssh_agent_auth.so",
         "/lib64/security/pam_ssh_agent_auth.so",
         "/lib/x86_64-linux-gnu/security/pam_ssh_agent_auth.so",
     ];
-    CANDIDATES.iter().map(PathBuf::from).find(|p| p.is_file())
+    for cand in CANDIDATES {
+        if let Ok(canon) = validate_trusted_system_library(cand) {
+            return Some(PathBuf::from(canon));
+        }
+    }
+    None
+}
+
+/// Discover a trusted root-owned Rust `pam_rssh` (`pam_rssh.so` or `libpam_rssh.so`) on RHEL 10 / Fedora 42+.
+pub fn find_pam_rssh_so() -> Option<PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        "/usr/lib64/security/pam_rssh.so",
+        "/usr/lib64/security/libpam_rssh.so",
+        "/usr/lib/security/pam_rssh.so",
+        "/usr/lib/security/libpam_rssh.so",
+        "/usr/lib/x86_64-linux-gnu/security/pam_rssh.so",
+        "/usr/lib/x86_64-linux-gnu/security/libpam_rssh.so",
+        "/usr/lib/aarch64-linux-gnu/security/pam_rssh.so",
+        "/usr/lib/aarch64-linux-gnu/security/libpam_rssh.so",
+        "/lib64/security/pam_rssh.so",
+        "/lib64/security/libpam_rssh.so",
+        "/lib/x86_64-linux-gnu/security/pam_rssh.so",
+        "/lib/x86_64-linux-gnu/security/libpam_rssh.so",
+    ];
+    for cand in CANDIDATES {
+        if let Ok(canon) = validate_trusted_system_library(cand) {
+            return Some(PathBuf::from(canon));
+        }
+    }
+    None
+}
+
+/// Verify `/etc/ssh/authorized_keys` (and all existing per-user key files inside) are
+/// root-owned, non-symlinks, and non-group/world-writable before enabling `LocalKeys` remote `sudo`.
+pub fn verify_root_owned_authorized_keys_dir(dir: &Path) -> Result<()> {
+    verify_root_owned_dir_and_ancestors(dir, 0o022)?;
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(SentinelError::Security(format!(
+                "refusing non-regular or symlinked key file inside {}: {}",
+                dir.display(),
+                p.display()
+            )));
+        }
+        if meta.uid() != 0 {
+            return Err(SentinelError::Security(format!(
+                "key file {} is owned by uid={} (must be root-owned uid=0 to prevent sudo bypass)",
+                p.display(),
+                meta.uid()
+            )));
+        }
+        if (meta.mode() & 0o022) != 0 {
+            return Err(SentinelError::Security(format!(
+                "key file {} is group- or world-writable (mode={:o})",
+                p.display(),
+                meta.mode() & 0o777
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Render `/etc/sudoers.d/90-sentinel-cac` drop-in content.
@@ -580,21 +656,49 @@ pub fn render_sudoers_dropin() -> &'static str {
 }
 
 /// Render the bracketed `pam_ssh_agent_auth.so` block inserted into `/etc/pam.d/sudo`.
+pub fn render_pam_sudo_block(mode: SshKeyMode) -> String {
+    render_pam_sudo_block_with_backend(mode, RemoteSudoBackend::PamSshAgentAuth, None)
+        .expect("PamSshAgentAuth supports both Sssd and LocalKeys")
+}
+
+/// Render the bracketed remote `sudo` PAM block for either `pam_ssh_agent_auth` or `pam_rssh`.
 ///
 /// Security invariants:
-/// - `Sssd` mode specifies `file=/dev/null` AND `authorized_keys_command_user=nobody` so
-///   `sss_ssh_authorizedkeys` never executes under the calling user's UID (prevents same-UID ptrace).
-/// - `LocalKeys` mode uses strictly root-owned `/etc/ssh/authorized_keys/%u` (NEVER `~/.ssh/authorized_keys`).
-pub fn render_pam_sudo_block(mode: SshKeyMode) -> String {
-    let rule = match mode {
-        SshKeyMode::Sssd => {
-            "auth sufficient pam_ssh_agent_auth.so file=/dev/null authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody"
-        }
-        SshKeyMode::LocalKeys => {
-            "auth sufficient pam_ssh_agent_auth.so file=/etc/ssh/authorized_keys/%u"
+/// - `Sssd` mode sets `authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys
+///   authorized_keys_command_user=nobody` (preventing same-UID `ptrace` tampering).
+/// - `LocalKeys` mode uses strictly root-owned `/etc/ssh/authorized_keys/%u` (for
+///   `pam_ssh_agent_auth`) or `/etc/ssh/authorized_keys/${user}` (for `pam_rssh`, which
+///   expands `${user}` via PAM item substitution rather than `%u`).
+pub fn render_pam_sudo_block_with_backend(
+    mode: SshKeyMode,
+    backend: RemoteSudoBackend,
+    pam_rssh_module_name: Option<&str>,
+) -> Result<String> {
+    let rule = match backend {
+        RemoteSudoBackend::PamSshAgentAuth | RemoteSudoBackend::Auto => match mode {
+            SshKeyMode::Sssd => {
+                "auth sufficient pam_ssh_agent_auth.so file=/dev/null authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody".to_string()
+            }
+            SshKeyMode::LocalKeys => {
+                "auth sufficient pam_ssh_agent_auth.so file=/etc/ssh/authorized_keys/%u".to_string()
+            }
+        },
+        RemoteSudoBackend::PamRssh => {
+            let module = match pam_rssh_module_name {
+                Some("libpam_rssh.so") => "libpam_rssh.so",
+                _ => "pam_rssh.so",
+            };
+            match mode {
+                SshKeyMode::Sssd => format!(
+                    "auth sufficient {module} authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody"
+                ),
+                SshKeyMode::LocalKeys => {
+                    format!("auth sufficient {module} auth_key_file=/etc/ssh/authorized_keys/${{user}}")
+                }
+            }
         }
     };
-    format!("{PAM_MARKER_START}\n{rule}\n{PAM_MARKER_END}\n")
+    Ok(format!("{PAM_MARKER_START}\n{rule}\n{PAM_MARKER_END}\n"))
 }
 
 /// Strictly remove Sentinel's bracketed `pam_ssh_agent_auth` block from `/etc/pam.d/sudo`.
@@ -646,12 +750,20 @@ fn is_preauth_guard_line(trimmed: &str) -> bool {
         || (trimmed.contains("pam_nologin.so") && trimmed.starts_with("auth"))
 }
 
-/// Insert or replace Sentinel's `pam_ssh_agent_auth` block cleanly inside `/etc/pam.d/sudo`.
-/// Scans past `#%PAM` header and any top-level `pam_env` / `pam_faillock preauth` lines
-/// before inserting `auth sufficient pam_ssh_agent_auth.so` ahead of password fallback.
+/// Insert or replace Sentinel's remote-sudo PAM block cleanly inside `/etc/pam.d/sudo`.
 pub fn merge_pam_sudo_content(existing: &str, mode: SshKeyMode) -> Result<String> {
+    merge_pam_sudo_content_with_backend(existing, mode, RemoteSudoBackend::PamSshAgentAuth, None)
+}
+
+/// Insert or replace Sentinel's remote-sudo PAM block for an explicit backend (`pam_ssh_agent_auth` or `pam_rssh`).
+pub fn merge_pam_sudo_content_with_backend(
+    existing: &str,
+    mode: SshKeyMode,
+    backend: RemoteSudoBackend,
+    pam_rssh_module_name: Option<&str>,
+) -> Result<String> {
     let cleaned = strip_pam_sudo_block(existing)?;
-    let block = render_pam_sudo_block(mode);
+    let block = render_pam_sudo_block_with_backend(mode, backend, pam_rssh_module_name)?;
     let lines: Vec<&str> = cleaned.lines().collect();
 
     let mut insert_idx = 0usize;
@@ -680,8 +792,7 @@ fn system_user_exists(username: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Enable hardened remote `sudo` using `pam_ssh_agent_auth` with `visudo -cf` pre-commit check
-/// and automatic password fallback (`auth sufficient`).
+/// Enable hardened remote `sudo` with automatic backend selection (`pam_ssh_agent_auth` or `pam_rssh`).
 pub fn enable_remote_sudo(
     mode: SshKeyMode,
     sudoers_dropin_path: &Path,
@@ -690,39 +801,166 @@ pub fn enable_remote_sudo(
     dry_run: bool,
     verify_host_binaries: bool,
 ) -> Result<SshActionResult> {
-    if verify_host_binaries {
-        if find_pam_ssh_agent_auth_so().is_none() {
-            return Err(SentinelError::InvalidInput(
-                "pam_ssh_agent_auth.so not found; install pam_ssh_agent_auth (RHEL 9) or libpam-ssh-agent-auth (Ubuntu/Debian). Note: RHEL 10 and Fedora 42+ removed pam_ssh_agent_auth; evaluate pam_rssh or SSSD console auth there."
-                    .to_string(),
-            ));
+    enable_remote_sudo_with_backend(
+        mode,
+        RemoteSudoBackend::Auto,
+        sudoers_dropin_path,
+        pam_sudo_path,
+        audit,
+        dry_run,
+        verify_host_binaries,
+    )
+}
+
+/// Enable hardened remote `sudo` with an explicit backend (`Auto`, `PamSshAgentAuth`, or `PamRssh`),
+/// mandatory `visudo -cf` pre-commit check, and automatic password fallback (`auth sufficient`).
+pub fn enable_remote_sudo_with_backend(
+    mode: SshKeyMode,
+    requested_backend: RemoteSudoBackend,
+    sudoers_dropin_path: &Path,
+    pam_sudo_path: &Path,
+    audit: &AuditSink,
+    dry_run: bool,
+    verify_host_binaries: bool,
+) -> Result<SshActionResult> {
+    let (detected_agent_auth, detected_rssh) = if verify_host_binaries {
+        (find_pam_ssh_agent_auth_so(), find_pam_rssh_so())
+    } else {
+        (None, None)
+    };
+
+    let (effective_backend, pam_rssh_name) = match requested_backend {
+        RemoteSudoBackend::PamSshAgentAuth => (RemoteSudoBackend::PamSshAgentAuth, None),
+        RemoteSudoBackend::PamRssh => {
+            let mod_name = detected_rssh
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "pam_rssh.so".to_string());
+            (RemoteSudoBackend::PamRssh, Some(mod_name))
         }
-        if mode == SshKeyMode::Sssd {
-            if !Path::new("/usr/bin/sss_ssh_authorizedkeys").is_file() {
-                return Err(SentinelError::InvalidInput(
-                    "/usr/bin/sss_ssh_authorizedkeys not found; install sssd or use --mode local-keys"
-                        .to_string(),
-                ));
+        RemoteSudoBackend::Auto => {
+            if detected_agent_auth.is_some() {
+                (RemoteSudoBackend::PamSshAgentAuth, None)
+            } else if let Some(rssh_path) = &detected_rssh {
+                let mod_name = rssh_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "pam_rssh.so".to_string());
+                (RemoteSudoBackend::PamRssh, Some(mod_name))
+            } else {
+                (RemoteSudoBackend::PamSshAgentAuth, None)
             }
-            if !system_user_exists("nobody") {
-                return Err(SentinelError::Security(
-                    "system user 'nobody' not found in /etc/passwd for authorized_keys_command_user"
-                        .to_string(),
-                ));
+        }
+    };
+
+    let mut warnings = Vec::new();
+    let _preview_block =
+        render_pam_sudo_block_with_backend(mode, effective_backend, pam_rssh_name.as_deref())?;
+
+    if verify_host_binaries {
+        let missing_pam_msg: Option<&'static str> = match effective_backend {
+            RemoteSudoBackend::PamSshAgentAuth | RemoteSudoBackend::Auto => {
+                if detected_agent_auth.is_none() {
+                    Some(if requested_backend == RemoteSudoBackend::PamSshAgentAuth {
+                        "trusted root-owned pam_ssh_agent_auth.so not found under /usr/lib*/security/; install pam_ssh_agent_auth (RHEL 9 / Rocky 9) or libpam-ssh-agent-auth (Ubuntu/Debian)"
+                    } else {
+                        "neither trusted pam_ssh_agent_auth.so nor pam_rssh.so was found; install pam_ssh_agent_auth (RHEL 9 / Rocky 9 / Ubuntu) or pam_rssh (RHEL 10 / Fedora 42+)"
+                    })
+                } else {
+                    None
+                }
+            }
+            RemoteSudoBackend::PamRssh => {
+                if detected_rssh.is_none() {
+                    Some(
+                        "trusted root-owned pam_rssh.so / libpam_rssh.so not found under /usr/lib*/security/; install pam_rssh RPM or build from z4yx/pam_rssh",
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(msg) = missing_pam_msg {
+            if dry_run {
+                warnings.push(format!("preflight: {msg}"));
+            } else {
+                audit.record_outcome_safe(
+                    "ssh.enable_remote_sudo",
+                    AuditPhase::Denied,
+                    &pam_sudo_path.to_string_lossy(),
+                    msg,
+                );
+                return Err(SentinelError::InvalidInput(msg.to_string()));
+            }
+        }
+
+        match mode {
+            SshKeyMode::Sssd => {
+                if resolve_system_binary(&["/usr/bin/sss_ssh_authorizedkeys"]).is_err() {
+                    let msg = "/usr/bin/sss_ssh_authorizedkeys not found or untrusted; install sssd or use --mode local-keys";
+                    if dry_run {
+                        warnings.push(format!("preflight: {msg}"));
+                    } else {
+                        audit.record_outcome_safe(
+                            "ssh.enable_remote_sudo",
+                            AuditPhase::Denied,
+                            &pam_sudo_path.to_string_lossy(),
+                            msg,
+                        );
+                        return Err(SentinelError::InvalidInput(msg.to_string()));
+                    }
+                }
+                if !system_user_exists("nobody") {
+                    let msg = "system user 'nobody' not found in /etc/passwd for authorized_keys_command_user";
+                    if dry_run {
+                        warnings.push(format!("preflight: {msg}"));
+                    } else {
+                        audit.record_outcome_safe(
+                            "ssh.enable_remote_sudo",
+                            AuditPhase::Denied,
+                            &pam_sudo_path.to_string_lossy(),
+                            msg,
+                        );
+                        return Err(SentinelError::Security(msg.to_string()));
+                    }
+                }
+            }
+            SshKeyMode::LocalKeys => {
+                if !dry_run {
+                    let auth_keys_dir = Path::new("/etc/ssh/authorized_keys");
+                    if let Err(err) = verify_root_owned_authorized_keys_dir(auth_keys_dir) {
+                        audit.record_outcome_safe(
+                            "ssh.enable_remote_sudo",
+                            AuditPhase::Denied,
+                            "/etc/ssh/authorized_keys",
+                            &err.to_string(),
+                        );
+                        return Err(err);
+                    }
+                }
             }
         }
     }
 
+    let backend_label = match effective_backend {
+        RemoteSudoBackend::PamRssh => pam_rssh_name.as_deref().unwrap_or("pam_rssh.so"),
+        _ => "pam_ssh_agent_auth.so",
+    };
+
     let sudoers_text = render_sudoers_dropin();
-    let mut warnings = Vec::new();
     let mut next_steps = vec![
         "On your workstation, load CAC with local confirmation + host restriction: ssh-add -c -h <server> -s <opensc-pkcs11.so>".to_string(),
         "Connect via host-scoped SSH config (never global Host * ForwardAgent) and test 'sudo -v'".to_string(),
     ];
     if mode == SshKeyMode::LocalKeys {
         warnings.push(
-            "LocalKeys mode reads strictly root-owned /etc/ssh/authorized_keys/<user> (0755 dir, 0644 file, owned by root:root); never point pam_ssh_agent_auth at user-writable ~/.ssh/authorized_keys."
-                .to_string(),
+            format!(
+                "LocalKeys mode ({backend_label}) reads strictly root-owned /etc/ssh/authorized_keys/<user> (0755 dir, 0644 file, owned by root:root); never point sudo PAM auth at user-writable ~/.ssh/authorized_keys."
+            ),
         );
         next_steps.insert(
             0,
@@ -742,7 +980,9 @@ pub fn enable_remote_sudo(
             ],
             warnings,
             next_steps,
-            message: "dry-run: would install visudo-checked sudoers drop-in and sufficient pam_ssh_agent_auth rule".to_string(),
+            message: format!(
+                "dry-run: would install visudo-checked sudoers drop-in and sufficient {backend_label} rule"
+            ),
         });
     }
 
@@ -807,7 +1047,23 @@ pub fn enable_remote_sudo(
         );
     }
 
-    let merged_pam = merge_pam_sudo_content(&existing_pam, mode)?;
+    let merged_pam = match merge_pam_sudo_content_with_backend(
+        &existing_pam,
+        mode,
+        effective_backend,
+        pam_rssh_name.as_deref(),
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            audit.record_outcome_safe(
+                "ssh.enable_remote_sudo",
+                AuditPhase::Denied,
+                &pam_sudo_path.to_string_lossy(),
+                &err.to_string(),
+            );
+            return Err(err);
+        }
+    };
 
     let prior_sudoers = match fs::symlink_metadata(sudoers_dropin_path) {
         Ok(m) if m.file_type().is_file() => Some(read_regular_file_fd_bounded(
@@ -820,14 +1076,18 @@ pub fn enable_remote_sudo(
                 sudoers_dropin_path.display()
             )));
         }
-        Err(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(SentinelError::Io(e)),
     };
 
     audit.record(
         "ssh.enable_remote_sudo",
         AuditPhase::Intent,
         &pam_sudo_path.to_string_lossy(),
-        &format!("mode={mode:?}, sudoers={}", sudoers_dropin_path.display()),
+        &format!(
+            "backend={backend_label}, mode={mode:?}, sudoers={}",
+            sudoers_dropin_path.display()
+        ),
     )?;
 
     if let Err(err) = write_file_atomic(sudoers_dropin_path, sudoers_text.as_bytes(), 0o440) {
@@ -860,7 +1120,9 @@ pub fn enable_remote_sudo(
         "ssh.enable_remote_sudo",
         AuditPhase::Completed,
         &pam_sudo_path.to_string_lossy(),
-        "enabled remote sudo with sufficient pam_ssh_agent_auth (password fallback preserved)",
+        &format!(
+            "enabled remote sudo with sufficient {backend_label} (password fallback preserved)"
+        ),
     )?;
 
     Ok(SshActionResult {
@@ -948,7 +1210,7 @@ pub fn disable_remote_sudo(
 
     let revert_res: Result<()> = (|| {
         if prior_sudoers.is_some() {
-            fs::remove_file(sudoers_dropin_path)?;
+            let _ = remove_file_pinned(sudoers_dropin_path)?;
         }
         if let Some(stripped) = &pam_update {
             if let Err(e) = write_file_atomic(pam_sudo_path, stripped.as_bytes(), 0o644) {
@@ -1071,6 +1333,26 @@ mod tests {
         let faillock_pos = merged.find("pam_faillock.so preauth").unwrap();
         let agent_pos = merged.find("pam_ssh_agent_auth.so").unwrap();
         assert!(faillock_pos < agent_pos);
+
+        // pam_rssh supports LocalKeys with `${user}` expansion and Sssd with authorized_keys_command.
+        let rssh_local = render_pam_sudo_block_with_backend(
+            SshKeyMode::LocalKeys,
+            RemoteSudoBackend::PamRssh,
+            Some("libpam_rssh.so"),
+        )
+        .unwrap();
+        assert!(rssh_local.contains(
+            "auth sufficient libpam_rssh.so auth_key_file=/etc/ssh/authorized_keys/${user}"
+        ));
+        assert!(!rssh_local.contains("~/.ssh"));
+        assert!(!rssh_local.contains("%u"));
+
+        let rssh_sssd =
+            render_pam_sudo_block_with_backend(SshKeyMode::Sssd, RemoteSudoBackend::PamRssh, None)
+                .unwrap();
+        assert!(rssh_sssd.contains(
+            "auth sufficient pam_rssh.so authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody"
+        ));
     }
 
     #[test]

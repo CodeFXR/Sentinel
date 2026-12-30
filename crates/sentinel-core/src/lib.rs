@@ -14,6 +14,7 @@ pub mod card;
 pub mod doctor;
 pub mod error;
 pub mod fips;
+pub mod host;
 pub mod platform;
 pub mod security;
 pub mod ssh;

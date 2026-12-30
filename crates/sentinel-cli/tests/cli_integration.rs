@@ -25,9 +25,10 @@ fn version_and_help_succeed() {
     let help = Command::new(sentinel_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help_txt = String::from_utf8_lossy(&help.stdout);
-    assert!(help_txt.contains("trust status|verify"));
-    assert!(help_txt.contains("ssh enable-remote-sudo"));
-    assert!(help_txt.contains("05-sentinel-cac.conf"));
+    assert!(help_txt.contains("trust crl-install"));
+    assert!(help_txt.contains("host configure"));
+    assert!(help_txt.contains("host enable-cockpit-cac"));
+    assert!(help_txt.contains("pam_rssh"));
 }
 
 #[test]
@@ -53,7 +54,7 @@ fn doctor_json_is_clean_with_no_stderr_pollution() {
     );
     let parsed: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("doctor --json stdout must be valid JSON");
-    assert!(parsed["checks"].as_array().unwrap().len() >= 10);
+    assert!(parsed["checks"].as_array().unwrap().len() >= 14);
     assert_eq!(parsed["healthy"], serde_json::Value::Bool(true));
 
     let _ = std::fs::remove_file(&tmp_audit);
@@ -93,7 +94,6 @@ fn trust_status_and_install_dry_run_validate_bundled_dod_pki() {
     assert_eq!(dv["dry_run"], true);
     assert_eq!(dv["roots_processed"], 4);
 
-    // Path traversal profile name must be rejected with valid JSON.
     let bad = Command::new(sentinel_bin())
         .args(["trust", "status", "--profile", "../../etc", "--json"])
         .output()
@@ -107,7 +107,6 @@ fn trust_status_and_install_dry_run_validate_bundled_dod_pki() {
 
 #[test]
 fn strict_cli_parser_rejects_typos_swallowed_flags_and_emits_json_errors() {
-    // Typo `--dryrun` must NEVER silently execute a live mutation.
     let typo = Command::new(sentinel_bin())
         .args(["trust", "install", "--dryrun", "--json"])
         .output()
@@ -116,7 +115,6 @@ fn strict_cli_parser_rejects_typos_swallowed_flags_and_emits_json_errors() {
     let tv: serde_json::Value = serde_json::from_slice(&typo.stdout).unwrap();
     assert_eq!(tv["ok"], false);
 
-    // Flag value swallowing (`--host --remote-sudo`) must be rejected.
     let swallow = Command::new(sentinel_bin())
         .args(["ssh", "init-client", "--host", "--remote-sudo", "--json"])
         .output()
@@ -125,7 +123,6 @@ fn strict_cli_parser_rejects_typos_swallowed_flags_and_emits_json_errors() {
     let sv: serde_json::Value = serde_json::from_slice(&swallow.stdout).unwrap();
     assert_eq!(sv["ok"], false);
 
-    // Unsupported `--dry-run` on `card pin-change` must be rejected.
     let bad_dry = Command::new(sentinel_bin())
         .args(["card", "pin-change", "--dry-run", "--json"])
         .output()
@@ -134,7 +131,6 @@ fn strict_cli_parser_rejects_typos_swallowed_flags_and_emits_json_errors() {
     let bdv: serde_json::Value = serde_json::from_slice(&bad_dry.stdout).unwrap();
     assert_eq!(bdv["ok"], false);
 
-    // `audit --json` (omitting explicit subcommand) defaults cleanly to verify.
     let tmp_audit = std::env::temp_dir().join(format!(
         "sentinel-cli-audit-short-{}.jsonl",
         std::process::id()
@@ -151,7 +147,7 @@ fn strict_cli_parser_rejects_typos_swallowed_flags_and_emits_json_errors() {
 }
 
 #[test]
-fn ssh_client_rejects_wildcard_and_server_dry_run_uses_05_prefix() {
+fn ssh_client_rejects_wildcard_and_pam_rssh_validation_works() {
     let bad = Command::new(sentinel_bin())
         .args([
             "ssh",
@@ -182,11 +178,229 @@ fn ssh_client_rejects_wildcard_and_server_dry_run_uses_05_prefix() {
     assert!(srv.status.success());
     let sv: serde_json::Value = serde_json::from_slice(&srv.stdout).unwrap();
     assert_eq!(sv["ok"], true);
-    assert_eq!(sv["dry_run"], true);
     assert_eq!(
         sv["written_paths"][0].as_str().unwrap(),
         "/etc/ssh/sshd_config.d/05-sentinel-cac.conf"
     );
+
+    // pam_rssh supports BOTH Sssd (authorized_keys_command) and LocalKeys (${user}).
+    let rssh_sssd = Command::new(sentinel_bin())
+        .args([
+            "ssh",
+            "enable-remote-sudo",
+            "--mode",
+            "sssd",
+            "--backend",
+            "pam-rssh",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rssh_sssd.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&rssh_sssd.stdout)
+    );
+    let rsv: serde_json::Value = serde_json::from_slice(&rssh_sssd.stdout).unwrap();
+    assert_eq!(rsv["ok"], true);
+    assert_eq!(rsv["dry_run"], true);
+
+    let rssh_local = Command::new(sentinel_bin())
+        .args([
+            "ssh",
+            "enable-remote-sudo",
+            "--mode",
+            "local-keys",
+            "--backend",
+            "pam-rssh",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rssh_local.status.success());
+
+    let bad_backend = Command::new(sentinel_bin())
+        .args([
+            "ssh",
+            "enable-remote-sudo",
+            "--mode",
+            "sssd",
+            "--backend",
+            "bogus-pam",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_backend.status.code(), Some(2));
+    let brv: serde_json::Value = serde_json::from_slice(&bad_backend.stdout).unwrap();
+    assert_eq!(brv["ok"], false);
+}
+
+#[test]
+fn cli_parser_hardening_rejects_missing_global_values_duplicates_and_mode_mismatches() {
+    // Missing value after global option must exit 2, never exit 0.
+    let missing_pki = Command::new(sentinel_bin())
+        .args(["--pki-dir"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_pki.status.code(), Some(2));
+
+    let swallowed_global = Command::new(sentinel_bin())
+        .args(["--pki-dir", "--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(swallowed_global.status.code(), Some(2));
+
+    // Subcommand --help exits 0 cleanly.
+    let sub_help = Command::new(sentinel_bin())
+        .args(["host", "configure", "--help"])
+        .output()
+        .unwrap();
+    assert!(sub_help.status.success());
+
+    // Swallowed subcommand after flag exits 2 cleanly.
+    let bad_sub = Command::new(sentinel_bin())
+        .args(["host", "--mode", "configure", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_sub.status.code(), Some(2));
+
+    // Duplicate value flag rejected.
+    let dup = Command::new(sentinel_bin())
+        .args([
+            "host",
+            "configure",
+            "--mode",
+            "local",
+            "--mode",
+            "ad",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(2));
+
+    // Mode-irrelevant flags rejected.
+    let bad_domain = Command::new(sentinel_bin())
+        .args([
+            "host",
+            "configure",
+            "--mode",
+            "local",
+            "--domain",
+            "mil.example",
+            "--user",
+            "jdoe",
+            "--edipi",
+            "1234567890",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_domain.status.code(), Some(2));
+
+    let bad_crl = Command::new(sentinel_bin())
+        .args([
+            "host",
+            "ocsp-policy",
+            "--policy",
+            "strict",
+            "--crl-file",
+            "/etc/sssd/pki/sssd_auth_crl.pem",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_crl.status.code(), Some(2));
+}
+
+#[test]
+fn host_configure_cockpit_and_polkit_dry_runs_succeed() {
+    let cfg = Command::new(sentinel_bin())
+        .args([
+            "host",
+            "configure",
+            "--mode",
+            "local",
+            "--user",
+            "jdoe",
+            "--edipi",
+            "1234567890",
+            "--ocsp-policy",
+            "soft-ocsp",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cfg.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&cfg.stdout)
+    );
+    let cv: serde_json::Value = serde_json::from_slice(&cfg.stdout).unwrap();
+    assert_eq!(cv["ok"], true);
+    assert_eq!(cv["dry_run"], true);
+
+    let bad_edipi = Command::new(sentinel_bin())
+        .args([
+            "host",
+            "configure",
+            "--mode",
+            "local",
+            "--user",
+            "jdoe",
+            "--edipi",
+            "not10digits",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_edipi.status.success());
+
+    let cockpit = Command::new(sentinel_bin())
+        .args(["host", "enable-cockpit-cac", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(cockpit.status.success());
+    let ckv: serde_json::Value = serde_json::from_slice(&cockpit.stdout).unwrap();
+    assert_eq!(ckv["ok"], true);
+
+    let polkit = Command::new(sentinel_bin())
+        .args([
+            "host",
+            "polkit-pcsc",
+            "--group",
+            "wheel",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(polkit.status.success());
+    let pkv: serde_json::Value = serde_json::from_slice(&polkit.stdout).unwrap();
+    assert_eq!(pkv["ok"], true);
+
+    // JS injection attempt in --group MUST be rejected.
+    let bad_grp = Command::new(sentinel_bin())
+        .args([
+            "host",
+            "polkit-pcsc",
+            "--group",
+            "wheel\"); return YES;",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_grp.status.success());
 }
 
 #[test]

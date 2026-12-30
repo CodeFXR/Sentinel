@@ -15,12 +15,13 @@
 
 use crate::audit::AuditSink;
 use crate::fips::sha256_openssl_evp;
+use crate::host::{find_p11_child_binary, is_cockpit_cac_enabled_in_text};
 use crate::platform::{PathLayout, PlatformInfo, SupportTier, detect_platform};
 use crate::security::{
-    resolve_system_binary, sanitize_terminal, sanitized_system_command,
-    validate_trusted_system_library,
+    read_regular_file_fd_bounded, resolve_system_binary, sanitize_terminal,
+    sanitized_system_command, validate_trusted_system_library,
 };
-use crate::ssh::{discover_pkcs11_library, find_pam_ssh_agent_auth_so};
+use crate::ssh::{discover_pkcs11_library, find_pam_rssh_so, find_pam_ssh_agent_auth_so};
 use crate::trust::inspect_pki_bundle;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -74,6 +75,8 @@ pub fn run_doctor(paths: &PathLayout) -> DoctorReport {
         check_scdaemon_conflict(),
         check_ssh_remote_sudo_readiness(paths),
         check_sssd_p11_child(paths),
+        check_host_sssd_logon(paths),
+        check_cockpit_cac(paths),
         check_audit_chain(paths),
     ];
 
@@ -767,15 +770,33 @@ fn check_scdaemon_conflict() -> DiagnosticCheck {
 }
 
 fn check_ssh_remote_sudo_readiness(paths: &PathLayout) -> DiagnosticCheck {
-    let sss_keys = Path::new("/usr/bin/sss_ssh_authorizedkeys").is_file();
+    let sss_keys = resolve_system_binary(&["/usr/bin/sss_ssh_authorizedkeys"]).is_ok();
     let pam_agent = find_pam_ssh_agent_auth_so().is_some();
+    let pam_rssh = find_pam_rssh_so().is_some();
     let sshd_configured = paths.sshd_dropin.is_file();
     let sudo_configured = paths.sudoers_dropin.is_file();
+    let pam_sudo_wired = fs::read_to_string("/etc/pam.d/sudo")
+        .map(|t| t.contains("pam_ssh_agent_auth.so") || t.contains("pam_rssh.so"))
+        .unwrap_or(false);
 
-    let status = if sshd_configured || sudo_configured {
-        CheckStatus::Pass
+    let (status, remediation) = if sudo_configured && (!pam_agent && !pam_rssh) {
+        (
+            CheckStatus::Warn,
+            Some(
+                "sudoers drop-in exists, but no trusted root-owned pam_ssh_agent_auth.so or pam_rssh.so was found."
+                    .to_string(),
+            ),
+        )
+    } else if sshd_configured || (sudo_configured && pam_sudo_wired && (pam_agent || pam_rssh)) {
+        (CheckStatus::Pass, None)
     } else {
-        CheckStatus::Info
+        (
+            CheckStatus::Info,
+            Some(
+                "Configure headless server CAC SSH via 'sudo sentinel ssh init-server --dry-run'."
+                    .to_string(),
+            ),
+        )
     };
 
     DiagnosticCheck {
@@ -783,21 +804,152 @@ fn check_ssh_remote_sudo_readiness(paths: &PathLayout) -> DiagnosticCheck {
         category: "server_ssh".to_string(),
         status,
         summary: format!(
-            "sss_ssh_authorizedkeys={sss_keys}, pam_ssh_agent_auth={pam_agent}, sshd_dropin={sshd_configured}, sudoers_dropin={sudo_configured}"
+            "sss_ssh_authorizedkeys={sss_keys}, pam_ssh_agent_auth={pam_agent}, pam_rssh={pam_rssh}, sshd_dropin={sshd_configured}, sudoers_dropin={sudo_configured}, pam_sudo={pam_sudo_wired}"
         ),
-        remediation: if !sshd_configured {
-            Some(
-                "Configure headless server CAC SSH via 'sudo sentinel ssh init-server --dry-run'."
+        remediation,
+    }
+}
+
+fn check_host_sssd_logon(paths: &PathLayout) -> DiagnosticCheck {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(&paths.sssd_dropin) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            DiagnosticCheck {
+                id: "host_sssd_logon".to_string(),
+                category: "sssd".to_string(),
+                status: CheckStatus::Fail,
+                summary: format!(
+                    "SSSD drop-in {} is not a regular file (symlink or special file refused)",
+                    paths.sssd_dropin.display()
+                ),
+                remediation: Some(
+                    "Replace with a regular 0600 root-owned file via 'sudo sentinel host configure'."
+                        .to_string(),
+                ),
+            }
+        }
+        Ok(meta) => {
+            let mode = meta.mode() & 0o777;
+            if meta.uid() != 0 {
+                DiagnosticCheck {
+                    id: "host_sssd_logon".to_string(),
+                    category: "sssd".to_string(),
+                    status: CheckStatus::Fail,
+                    summary: format!(
+                        "{} is owned by uid={} (SSSD requires root ownership)",
+                        paths.sssd_dropin.display(),
+                        meta.uid()
+                    ),
+                    remediation: Some(format!(
+                        "Fix ownership: sudo chown root:root {}",
+                        paths.sssd_dropin.display()
+                    )),
+                }
+            } else if (mode & 0o077) != 0 {
+                DiagnosticCheck {
+                    id: "host_sssd_logon".to_string(),
+                    category: "sssd".to_string(),
+                    status: CheckStatus::Fail,
+                    summary: format!(
+                        "{} has mode {:o} (SSSD ignores drop-ins unless 0600)",
+                        paths.sssd_dropin.display(),
+                        mode
+                    ),
+                    remediation: Some(format!(
+                        "Fix permissions: sudo chmod 0600 {}",
+                        paths.sssd_dropin.display()
+                    )),
+                }
+            } else {
+                let crl_present = paths.sssd_crl_file.is_file();
+                DiagnosticCheck {
+                    id: "host_sssd_logon".to_string(),
+                    category: "sssd".to_string(),
+                    status: CheckStatus::Pass,
+                    summary: format!(
+                        "SSSD smart card drop-in present at {} (uid=0, mode={:o}, crl_cache={crl_present})",
+                        paths.sssd_dropin.display(),
+                        mode
+                    ),
+                    remediation: None,
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiagnosticCheck {
+            id: "host_sssd_logon".to_string(),
+            category: "sssd".to_string(),
+            status: CheckStatus::Info,
+            summary: format!(
+                "Sentinel SSSD drop-in {} not configured yet",
+                paths.sssd_dropin.display()
+            ),
+            remediation: Some(
+                "Configure SSSD smart card logon with 'sudo sentinel host configure --mode ad|idm|local --dry-run'."
                     .to_string(),
-            )
-        } else {
-            None
+            ),
+        },
+        Err(e) => DiagnosticCheck {
+            id: "host_sssd_logon".to_string(),
+            category: "sssd".to_string(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "Cannot inspect {}: {e}",
+                paths.sssd_dropin.display()
+            ),
+            remediation: None,
         },
     }
 }
 
+fn check_cockpit_cac(paths: &PathLayout) -> DiagnosticCheck {
+    let cockpit_installed = Path::new("/usr/libexec/cockpit-ws").is_file()
+        || Path::new("/usr/lib/cockpit/cockpit-ws").is_file()
+        || Path::new("/usr/sbin/cockpit-tls").is_file();
+    if !cockpit_installed {
+        return DiagnosticCheck {
+            id: "cockpit_cac".to_string(),
+            category: "server_web".to_string(),
+            status: CheckStatus::Info,
+            summary: "Cockpit web console not installed".to_string(),
+            remediation: None,
+        };
+    }
+
+    let enabled = read_regular_file_fd_bounded(&paths.cockpit_conf, 1024 * 1024)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|txt| is_cockpit_cac_enabled_in_text(&txt))
+        .unwrap_or(false);
+
+    if enabled {
+        DiagnosticCheck {
+            id: "cockpit_cac".to_string(),
+            category: "server_web".to_string(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "Cockpit installed with [WebService] ClientCertAuthentication enabled ({})",
+                paths.cockpit_conf.display()
+            ),
+            remediation: None,
+        }
+    } else {
+        DiagnosticCheck {
+            id: "cockpit_cac".to_string(),
+            category: "server_web".to_string(),
+            status: CheckStatus::Info,
+            summary:
+                "Cockpit web console installed; smart card ClientCertAuthentication not enabled"
+                    .to_string(),
+            remediation: Some(
+                "Enable CAC login for Cockpit via 'sudo sentinel host enable-cockpit-cac --dry-run'."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
 fn check_sssd_p11_child(paths: &PathLayout) -> DiagnosticCheck {
-    let p11_child = Path::new("/usr/libexec/sssd/p11_child").is_file();
+    let p11_child = find_p11_child_binary().is_ok();
     let ca_db = paths.sssd_ca_db.is_file();
     let status = if p11_child && ca_db {
         CheckStatus::Pass

@@ -62,9 +62,11 @@ pub struct PathLayout {
     pub audit_log: PathBuf,
     pub sssd_dropin: PathBuf,
     pub sssd_ca_db: PathBuf,
+    pub sssd_crl_file: PathBuf,
     pub sshd_dropin: PathBuf,
     pub sudoers_dropin: PathBuf,
     pub polkit_pcsc_rules: PathBuf,
+    pub cockpit_conf: PathBuf,
 }
 
 impl PathLayout {
@@ -124,9 +126,11 @@ impl PathLayout {
             audit_log,
             sssd_dropin: PathBuf::from("/etc/sssd/conf.d/90-sentinel-cac.conf"),
             sssd_ca_db: PathBuf::from("/etc/sssd/pki/sssd_auth_ca_db.pem"),
+            sssd_crl_file: PathBuf::from("/etc/sssd/pki/sssd_auth_crl.pem"),
             sshd_dropin: PathBuf::from("/etc/ssh/sshd_config.d/05-sentinel-cac.conf"),
             sudoers_dropin: PathBuf::from("/etc/sudoers.d/90-sentinel-cac"),
             polkit_pcsc_rules: PathBuf::from("/etc/polkit-1/rules.d/90-sentinel-pcsc.rules"),
+            cockpit_conf: PathBuf::from("/etc/cockpit/cockpit.conf"),
         }
     }
 }

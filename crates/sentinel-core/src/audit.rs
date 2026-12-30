@@ -195,6 +195,26 @@ impl AuditSink {
         Ok(record)
     }
 
+    /// Record a `Failed` or `Denied` outcome reliably: if `detail` contains a pattern rejected
+    /// by `looks_like_secret` (e.g., an external tool's stderr mentioning `token=` or `PIN:`),
+    /// fall back to recording a static redacted detail so the failure is never silently dropped.
+    pub fn record_outcome_safe(
+        &self,
+        event_type: &str,
+        phase: AuditPhase,
+        target: &str,
+        detail: &str,
+    ) {
+        if self.record(event_type, phase, target, detail).is_err() {
+            let _ = self.record(
+                event_type,
+                phase,
+                target,
+                "operation rejected or failed (diagnostic detail redacted by secret filter)",
+            );
+        }
+    }
+
     /// Verify full hash-chain integrity across the active log and optional `.1` rotated segment.
     pub fn verify_chain(&self) -> Result<AuditVerifyReport> {
         let path_str = self.path.to_string_lossy().to_string();
