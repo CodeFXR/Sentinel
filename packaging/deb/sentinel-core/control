@@ -8,7 +8,7 @@ Homepage: https://github.com/CodeFXR/Sentinel
 
 Package: sentinel-core
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}
+Depends: ${shlibs:Depends}, ${misc:Depends}, openssl
 Recommends: sentinel-dod-pki, opensc, p11-kit, pcscd, sssd
 Description: Headless DoD CAC/PIV authentication, trust, and diagnostics engine
  Sentinel Core provides the headless native Rust CLI (sentinel) for DoD Common

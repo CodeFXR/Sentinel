@@ -1,3 +1,5 @@
+%global debug_package %{nil}
+
 Name:           sentinel-core
 Version:        0.1.0
 Release:        1%{?dist}
@@ -11,6 +13,7 @@ BuildRequires:  rust >= 1.85
 
 # Strictly headless runtime dependencies: zero GTK, Slint, X11, Wayland, or Polkit deps.
 Requires:       glibc
+Requires:       openssl
 Recommends:     sentinel-dod-pki
 Recommends:     opensc
 Recommends:     p11-kit
