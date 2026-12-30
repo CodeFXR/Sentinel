@@ -987,10 +987,15 @@ pub fn enable_remote_sudo_with_backend(
     }
 
     // Validate sudoers drop-in in a private 0700 temp directory with resolved `visudo -cf`
-    // BEFORE touching /etc/sudoers.d/.
+    // BEFORE touching /etc/sudoers.d/. Supports classic `sudo` and Ubuntu 25.10+/26.04 `sudo-rs`.
     if verify_host_binaries {
-        let visudo_bin =
-            resolve_system_binary(&["/usr/sbin/visudo", "/usr/bin/visudo", "/sbin/visudo"])?;
+        let visudo_bin = resolve_system_binary(&[
+            "/usr/sbin/visudo",
+            "/usr/bin/visudo",
+            "/sbin/visudo",
+            "/usr/bin/visudo-rs",
+            "/usr/lib/cargo/bin/visudo",
+        ])?;
         let stage_dir = PrivateTempDir::new("sentinel-sudoers-stage")?;
         let stage_path = stage_dir.path().join("90-sentinel-cac");
         write_file_atomic(&stage_path, sudoers_text.as_bytes(), 0o440)?;

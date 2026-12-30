@@ -691,6 +691,7 @@ pub fn resolve_system_binary(candidates: &[&str]) -> Result<PathBuf> {
         "/bin/",
         "/sbin/",
         "/usr/libexec/",
+        "/usr/lib/cargo/bin/",
         "/usr/lib/x86_64-linux-gnu/sssd/",
         "/usr/lib/aarch64-linux-gnu/sssd/",
     ];
@@ -710,7 +711,9 @@ pub fn resolve_system_binary(candidates: &[&str]) -> Result<PathBuf> {
             continue;
         }
         if let Ok(meta) = fs::metadata(&canon) {
-            if meta.is_file() && (meta.mode() & 0o022) == 0 && (meta.mode() & 0o111) != 0 {
+            let uid_ok = crate::platform::current_euid() != 0 || meta.uid() == 0;
+            if meta.is_file() && uid_ok && (meta.mode() & 0o022) == 0 && (meta.mode() & 0o111) != 0
+            {
                 return Ok(canon);
             }
         }

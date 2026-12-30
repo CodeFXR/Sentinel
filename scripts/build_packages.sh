@@ -22,7 +22,7 @@ if ! command -v podman >/dev/null 2>&1; then
 fi
 
 mkdir -p "${DIST_DIR}"
-rm -f "${DIST_DIR}"/*.rpm "${DIST_DIR}"/*.deb "${DIST_DIR}/SHA256SUMS" "${DIST_DIR}/sentinel-el9-bin"
+rm -f "${DIST_DIR}"/sentinel-*.rpm "${DIST_DIR}"/sentinel-*.deb "${DIST_DIR}/SHA256SUMS" "${DIST_DIR}/sentinel-el9-bin"
 
 echo "=== [1/3] Building Rocky Linux 9 (glibc 2.34) RPMs via rpmbuild ==="
 podman run --rm --security-opt label=disable \
