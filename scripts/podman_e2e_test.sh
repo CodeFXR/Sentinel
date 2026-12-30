@@ -95,6 +95,7 @@ grep -q '"ok": true' /tmp/ssh_local.json
 SSHD_T="$(sshd -T)"
 grep -iq '^passwordauthentication no$' <<< "${SSHD_T}"
 grep -iq '^pubkeyauthentication yes$' <<< "${SSHD_T}"
+grep -iq '^authorizedkeysfile .*/etc/ssh/authorized_keys/%u' <<< "${SSHD_T}"
 
 "${BIN}" ssh init-server --mode sssd --disable-passwords --json > /tmp/ssh_sssd.json
 grep -q '"ok": true' /tmp/ssh_sssd.json

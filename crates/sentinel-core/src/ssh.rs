@@ -199,6 +199,19 @@ fn has_top_level_include(config_text: &str, include_line: &str) -> bool {
     false
 }
 
+fn has_ssh_askpass_helper() -> bool {
+    [
+        "/usr/libexec/openssh/ssh-askpass",
+        "/usr/libexec/openssh/gnome-ssh-askpass",
+        "/usr/bin/ksshaskpass",
+        "/usr/bin/ssh-askpass",
+        "/usr/lib/ssh/ssh-askpass",
+        "/usr/lib/openssh/gnome-ssh-askpass",
+    ]
+    .iter()
+    .any(|p| Path::new(p).is_file())
+}
+
 /// Configure a host-scoped workstation SSH client drop-in under `<ssh_dir>/config.d/`.
 pub fn init_ssh_client(
     host: &str,
@@ -226,22 +239,36 @@ pub fn init_ssh_client(
     if let Some(u) = clean_user {
         dropin.push_str(&format!("    User {u}\n"));
     }
-    dropin.push_str(&format!("    PKCS11Provider {pkcs11_lib}\n"));
-    dropin.push_str("    IdentitiesOnly yes\n");
     if remote_sudo {
+        // When forwarding ssh-agent for remote CAC sudo, authenticate via the agent-loaded
+        // CAC keys (`ssh-add -s <lib>`). Do NOT set `IdentitiesOnly yes` (which ignores
+        // ssh-agent keys) or duplicate `PKCS11Provider` (which offers all CAC certs twice
+        // and can exceed sshd MaxAuthTries 6).
         dropin.push_str(
-            "    # Scoped strictly to this host; load card via 'ssh-add -c -h <host> -s <lib>'\n",
+            "    # Scoped strictly to this host; load card via 'ssh-add -s <lib>' (or '-c' with ssh-askpass)\n",
         );
         dropin.push_str("    ForwardAgent yes\n");
+    } else {
+        dropin.push_str(&format!("    PKCS11Provider {pkcs11_lib}\n"));
+        dropin.push_str("    IdentitiesOnly yes\n");
     }
 
+    let mut warnings = Vec::new();
     let mut next_steps = Vec::new();
     if remote_sudo {
+        if has_ssh_askpass_helper() {
+            next_steps.push(format!(
+                "Load CAC with local confirmation + host restriction: ssh-add -c -h {clean_host} -s {pkcs11_lib}"
+            ));
+        } else {
+            warnings.push(
+                "No ssh-askpass helper found (/usr/libexec/openssh/ssh-askpass or ksshaskpass); omit '-c' from ssh-add or install openssh-askpass/ksshaskpass first, otherwise ssh-agent refuses -c signatures."
+                    .to_string(),
+            );
+            next_steps.push(format!("Load CAC into ssh-agent: ssh-add -s {pkcs11_lib}"));
+        }
         next_steps.push(format!(
-            "Load CAC with local confirmation + host restriction: ssh-add -c -h {clean_host} -s {pkcs11_lib}"
-        ));
-        next_steps.push(format!(
-            "Connect and test remote sudo: ssh {clean_host} && sudo -v"
+            "Connect and test remote sudo: ssh {clean_host} 'sudo -k && sudo id'"
         ));
     } else {
         next_steps.push(format!("Connect with CAC: ssh {clean_host}"));
@@ -253,7 +280,7 @@ pub fn init_ssh_client(
             dry_run: true,
             action: "ssh_init_client".to_string(),
             written_paths: vec![dropin_path.to_string_lossy().to_string()],
-            warnings: Vec::new(),
+            warnings,
             next_steps,
             message: format!(
                 "dry-run: would write host-scoped SSH client config for '{clean_host}'"
@@ -337,7 +364,7 @@ pub fn init_ssh_client(
             dropin_path.to_string_lossy().to_string(),
             main_config.to_string_lossy().to_string(),
         ],
-        warnings: Vec::new(),
+        warnings,
         next_steps,
         message: format!("configured host-scoped CAC SSH client for '{clean_host}'"),
     })
@@ -351,9 +378,14 @@ pub fn render_sshd_dropin(mode: SshKeyMode, disable_passwords: bool) -> String {
         "# Uses 05- prefix so OpenSSH first-match-wins beats 50-cloud-init / 50-redhat.\n",
     );
     out.push_str("PubkeyAuthentication yes\n");
-    if mode == SshKeyMode::Sssd {
-        out.push_str("AuthorizedKeysCommand /usr/bin/sss_ssh_authorizedkeys\n");
-        out.push_str("AuthorizedKeysCommandUser nobody\n");
+    match mode {
+        SshKeyMode::Sssd => {
+            out.push_str("AuthorizedKeysCommand /usr/bin/sss_ssh_authorizedkeys\n");
+            out.push_str("AuthorizedKeysCommandUser nobody\n");
+        }
+        SshKeyMode::LocalKeys => {
+            out.push_str("AuthorizedKeysFile /etc/ssh/authorized_keys/%u .ssh/authorized_keys\n");
+        }
     }
     if disable_passwords {
         out.push_str("PasswordAuthentication no\n");
@@ -375,6 +407,7 @@ pub fn verify_sshd_effective_config(
     let mut pw_ok = !disable_passwords;
     let mut kbdi_ok = !disable_passwords;
     let mut auth_cmd_ok = mode != SshKeyMode::Sssd;
+    let mut auth_file_ok = mode != SshKeyMode::LocalKeys;
 
     for raw in sshd_t_stdout.lines() {
         let line = raw.trim().to_ascii_lowercase();
@@ -390,6 +423,13 @@ pub fn verify_sshd_effective_config(
         if line == "authorizedkeyscommand /usr/bin/sss_ssh_authorizedkeys" {
             auth_cmd_ok = true;
         }
+        if line.starts_with("authorizedkeysfile ")
+            && line
+                .split_whitespace()
+                .any(|tok| tok == "/etc/ssh/authorized_keys/%u")
+        {
+            auth_file_ok = true;
+        }
     }
 
     let mut failures = Vec::new();
@@ -398,6 +438,9 @@ pub fn verify_sshd_effective_config(
     }
     if !auth_cmd_ok {
         failures.push("authorizedkeyscommand is not '/usr/bin/sss_ssh_authorizedkeys'");
+    }
+    if !auth_file_ok {
+        failures.push("authorizedkeysfile does not include '/etc/ssh/authorized_keys/%u'");
     }
     if disable_passwords && !pw_ok {
         failures.push(
@@ -1307,6 +1350,19 @@ mod tests {
 
         let effective_ok = "pubkeyauthentication yes\nauthorizedkeyscommand /usr/bin/sss_ssh_authorizedkeys\npasswordauthentication no\nkbdinteractiveauthentication no\n";
         assert!(verify_sshd_effective_config(effective_ok, SshKeyMode::Sssd, true).is_ok());
+
+        // LocalKeys mode MUST emit and verify AuthorizedKeysFile /etc/ssh/authorized_keys/%u.
+        let local_dropin = render_sshd_dropin(SshKeyMode::LocalKeys, false);
+        assert!(
+            local_dropin
+                .contains("AuthorizedKeysFile /etc/ssh/authorized_keys/%u .ssh/authorized_keys")
+        );
+        let local_t_ok = "pubkeyauthentication yes\nauthorizedkeysfile /etc/ssh/authorized_keys/%u .ssh/authorized_keys\n";
+        assert!(verify_sshd_effective_config(local_t_ok, SshKeyMode::LocalKeys, false).is_ok());
+        let local_t_missing = "pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys\n";
+        assert!(
+            verify_sshd_effective_config(local_t_missing, SshKeyMode::LocalKeys, false).is_err()
+        );
 
         // Earlier cloud-init drop-in overriding PasswordAuthentication yes must FAIL.
         let effective_shadowed = "pubkeyauthentication yes\nauthorizedkeyscommand /usr/bin/sss_ssh_authorizedkeys\npasswordauthentication yes\nkbdinteractiveauthentication no\n";
