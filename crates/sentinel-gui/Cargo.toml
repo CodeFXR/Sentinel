@@ -1,0 +1,31 @@
+[package]
+name = "sentinel-gui"
+version = "0.1.0-dev"
+edition = "2024"
+license = "AGPL-3.0-only"
+authors = ["CodeFXR"]
+description = "Native Slint desktop ActivClient interface and Zero Trust CAC SSH agent for Sentinel"
+rust-version = "1.85"
+
+[[bin]]
+name = "sentinel-gui"
+path = "src/main.rs"
+
+[dependencies]
+sentinel-core = { path = "../sentinel-core" }
+slint = { version = "1", default-features = false, features = [
+    "compat-1-2",
+    "std",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+] }
+
+[build-dependencies]
+slint-build = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -3,6 +3,9 @@ members = [
     "crates/sentinel-core",
     "crates/sentinel-cli",
 ]
+exclude = [
+    "crates/sentinel-gui",
+]
 resolver = "2"
 
 [workspace.package]

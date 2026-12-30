@@ -222,12 +222,41 @@ pub fn init_ssh_client(
     audit: &AuditSink,
     dry_run: bool,
 ) -> Result<SshActionResult> {
+    init_ssh_client_with_agent(
+        host,
+        user,
+        pkcs11_override,
+        remote_sudo,
+        None,
+        ssh_dir,
+        audit,
+        dry_run,
+    )
+}
+
+/// Configure a host-scoped workstation SSH client drop-in under `<ssh_dir>/config.d/`,
+/// optionally pinning `IdentityAgent` to Sentinel's Zero Trust PKCS#11 agent socket.
+#[allow(clippy::too_many_arguments)]
+pub fn init_ssh_client_with_agent(
+    host: &str,
+    user: Option<&str>,
+    pkcs11_override: Option<&str>,
+    remote_sudo: bool,
+    identity_agent: Option<&Path>,
+    ssh_dir: &Path,
+    audit: &AuditSink,
+    dry_run: bool,
+) -> Result<SshActionResult> {
     let clean_host = validate_ssh_host(host)?;
     let clean_user = match user {
         Some(u) => Some(validate_ssh_user(u)?),
         None => None,
     };
-    let pkcs11_lib = discover_pkcs11_library(pkcs11_override)?;
+    let pkcs11_lib = if identity_agent.is_some() {
+        String::new()
+    } else {
+        discover_pkcs11_library(pkcs11_override)?
+    };
 
     let config_d = ssh_dir.join("config.d");
     let dropin_path = config_d.join(format!("90-sentinel-{clean_host}.conf"));
@@ -239,7 +268,22 @@ pub fn init_ssh_client(
     if let Some(u) = clean_user {
         dropin.push_str(&format!("    User {u}\n"));
     }
-    if remote_sudo {
+    if let Some(agent_sock) = identity_agent {
+        let sock_str = agent_sock.to_string_lossy();
+        if sock_str.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+            return Err(SentinelError::InvalidInput(
+                "identity agent socket path contains forbidden whitespace or control characters"
+                    .into(),
+            ));
+        }
+        dropin.push_str(
+            "    # Routed through Sentinel Zero Trust PKCS#11 agent (prompts CAC PIN per policy)\n",
+        );
+        dropin.push_str(&format!("    IdentityAgent {sock_str}\n"));
+        if remote_sudo {
+            dropin.push_str("    ForwardAgent yes\n");
+        }
+    } else if remote_sudo {
         // When forwarding ssh-agent for remote CAC sudo, authenticate via the agent-loaded
         // CAC keys (`ssh-add -s <lib>`). Do NOT set `IdentitiesOnly yes` (which ignores
         // ssh-agent keys) or duplicate `PKCS11Provider` (which offers all CAC certs twice
@@ -255,7 +299,21 @@ pub fn init_ssh_client(
 
     let mut warnings = Vec::new();
     let mut next_steps = Vec::new();
-    if remote_sudo {
+    if let Some(agent_sock) = identity_agent {
+        next_steps.push(format!(
+            "Start Sentinel Zero Trust Agent (GUI or CLI): sentinel agent --pin-timeout 0 (socket: {})",
+            agent_sock.display()
+        ));
+        if remote_sudo {
+            next_steps.push(format!(
+                "Connect and verify per-action CAC PIN prompt: ssh {clean_host} 'sudo -k && sudo id'"
+            ));
+        } else {
+            next_steps.push(format!(
+                "Connect with Zero Trust CAC PIN prompt: ssh {clean_host}"
+            ));
+        }
+    } else if remote_sudo {
         if has_ssh_askpass_helper() {
             next_steps.push(format!(
                 "Load CAC with local confirmation + host restriction: ssh-add -c -h {clean_host} -s {pkcs11_lib}"
@@ -693,9 +751,24 @@ pub fn verify_root_owned_authorized_keys_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Render `/etc/sudoers.d/90-sentinel-cac` drop-in content.
+/// Render `/etc/sudoers.d/90-sentinel-cac` drop-in content (default admin sudo timeout untouched).
 pub fn render_sudoers_dropin() -> &'static str {
     "# Managed by Sentinel (sentinel ssh enable-remote-sudo)\nDefaults env_keep += \"SSH_AUTH_SOCK\"\n"
+}
+
+/// Render `/etc/sudoers.d/90-sentinel-cac` with an optional `Defaults timestamp_timeout=<minutes>`
+/// (`Some(0)` enforces DISA RHEL 9/10 STIG V-258084 re-authentication on every `sudo`).
+pub fn render_sudoers_dropin_with_timeout(sudo_timeout_mins: Option<u32>) -> String {
+    let mut out = render_sudoers_dropin().to_string();
+    if let Some(mins) = sudo_timeout_mins {
+        if mins == 0 {
+            out.push_str(
+                "# DISA STIG V-258084 Zero Trust: re-authenticate on every sudo command\n",
+            );
+        }
+        out.push_str(&format!("Defaults timestamp_timeout={mins}\n"));
+    }
+    out
 }
 
 /// Render the bracketed `pam_ssh_agent_auth.so` block inserted into `/etc/pam.d/sudo`.
@@ -866,6 +939,31 @@ pub fn enable_remote_sudo_with_backend(
     dry_run: bool,
     verify_host_binaries: bool,
 ) -> Result<SshActionResult> {
+    enable_remote_sudo_with_options(
+        mode,
+        requested_backend,
+        None,
+        sudoers_dropin_path,
+        pam_sudo_path,
+        audit,
+        dry_run,
+        verify_host_binaries,
+    )
+}
+
+/// Enable hardened remote `sudo` with an explicit backend and optional `--sudo-timeout <minutes>`
+/// (`Some(0)` enforces DISA STIG V-258084 re-authentication on every `sudo`; `None` preserves host default).
+#[allow(clippy::too_many_arguments)]
+pub fn enable_remote_sudo_with_options(
+    mode: SshKeyMode,
+    requested_backend: RemoteSudoBackend,
+    sudo_timeout_mins: Option<u32>,
+    sudoers_dropin_path: &Path,
+    pam_sudo_path: &Path,
+    audit: &AuditSink,
+    dry_run: bool,
+    verify_host_binaries: bool,
+) -> Result<SshActionResult> {
     let (detected_agent_auth, detected_rssh) = if verify_host_binaries {
         (find_pam_ssh_agent_auth_so(), find_pam_rssh_so())
     } else {
@@ -994,7 +1092,7 @@ pub fn enable_remote_sudo_with_backend(
         _ => "pam_ssh_agent_auth.so",
     };
 
-    let sudoers_text = render_sudoers_dropin();
+    let sudoers_text = render_sudoers_dropin_with_timeout(sudo_timeout_mins);
     let mut next_steps = vec![
         "On your workstation, load CAC with local confirmation + host restriction: ssh-add -c -h <server> -s <opensc-pkcs11.so>".to_string(),
         "Connect via host-scoped SSH config (never global Host * ForwardAgent) and test 'sudo -v'".to_string(),
@@ -1414,6 +1512,15 @@ mod tests {
         assert!(rssh_sssd.contains(
             "auth sufficient pam_rssh.so authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody"
         ));
+
+        // Optional STIG/admin sudo timeout rendering.
+        assert!(!render_sudoers_dropin_with_timeout(None).contains("timestamp_timeout"));
+        assert!(
+            render_sudoers_dropin_with_timeout(Some(0)).contains("Defaults timestamp_timeout=0")
+        );
+        assert!(
+            render_sudoers_dropin_with_timeout(Some(1)).contains("Defaults timestamp_timeout=1")
+        );
     }
 
     #[test]

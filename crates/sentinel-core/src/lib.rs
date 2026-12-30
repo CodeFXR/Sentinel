@@ -9,8 +9,10 @@
 //! (Slint, GTK, Qt, X11, Wayland, WebKit) or desktop-only daemon so headless
 //! Linux servers can run `sentinel-core` with a minimal libc-only footprint.
 
+pub mod agent;
 pub mod audit;
 pub mod card;
+pub mod desktop;
 pub mod doctor;
 pub mod error;
 pub mod fips;

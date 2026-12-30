@@ -1,0 +1,254 @@
+import { Tokens } from "tokens.slint";
+
+export component StatusPill inherits Rectangle {
+    in property <string> label;
+    // "pass" | "warn" | "danger" | "info" | "neutral"
+    in property <string> tone: "neutral";
+
+    height: 24px;
+    border-radius: Tokens.radius-sm;
+    border-width: 1px;
+    background: tone == "pass" ? Tokens.status-pass-bg
+              : tone == "warn" ? Tokens.status-warn-bg
+              : tone == "danger" ? Tokens.status-danger-bg
+              : tone == "info" ? Tokens.status-info-bg
+              : Tokens.bg-elevated;
+    border-color: tone == "pass" ? Tokens.status-pass-border
+                : tone == "warn" ? Tokens.status-warn-border
+                : tone == "danger" ? Tokens.status-danger-border
+                : tone == "info" ? Tokens.status-info-border
+                : Tokens.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            y: (parent.height - self.height) / 2;
+            background: tone == "pass" ? Tokens.status-pass
+                      : tone == "warn" ? Tokens.status-warn
+                      : tone == "danger" ? Tokens.status-danger
+                      : tone == "info" ? Tokens.status-info
+                      : Tokens.text-muted;
+        }
+
+        Text {
+            text: root.label;
+            font-size: Tokens.font-caption;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: tone == "pass" ? Tokens.status-pass
+                 : tone == "warn" ? Tokens.status-warn
+                 : tone == "danger" ? Tokens.status-danger
+                 : tone == "info" ? Tokens.status-info
+                 : Tokens.text-secondary;
+        }
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    // "primary" | "secondary" | "destructive"
+    in property <string> variant: "secondary";
+    in property <bool> enabled: true;
+    in property <bool> busy: false;
+    callback clicked();
+
+    height: 36px;
+    min-width: 96px;
+    border-radius: Tokens.radius-sm;
+    border-width: 1px;
+    opacity: root.enabled && !root.busy ? 1.0 : 0.48;
+
+    background: !root.enabled || root.busy ? Tokens.bg-elevated
+              : root.variant == "primary" ? (ta.pressed ? Tokens.accent-active : ta.has-hover ? Tokens.accent-hover : Tokens.accent-primary)
+              : root.variant == "destructive" ? (ta.pressed ? Tokens.status-danger-active : ta.has-hover ? Tokens.status-danger-hover : Tokens.status-danger)
+              : (ta.pressed ? Tokens.bg-active : ta.has-hover ? Tokens.bg-hover : Tokens.bg-elevated);
+
+    border-color: fs.has-focus ? Tokens.border-focus
+                : root.variant == "primary" ? Tokens.accent-hover
+                : root.variant == "destructive" ? Tokens.status-danger
+                : Tokens.border-strong;
+
+    animate background { duration: 120ms; }
+    animate border-color { duration: 120ms; }
+
+    fs := FocusScope {
+        enabled: root.enabled && !root.busy;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled && !root.busy;
+        mouse-cursor: root.enabled && !root.busy ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+
+        Text {
+            text: root.busy ? "Working..." : root.label;
+            font-size: Tokens.font-body;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: (root.variant == "primary" || root.variant == "destructive")
+                 ? Tokens.text-on-accent
+                 : Tokens.text-primary;
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> badge: "";
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 38px;
+    border-radius: Tokens.radius-sm;
+    border-width: 1px;
+    background: root.selected ? Tokens.accent-tint
+              : ta.pressed ? Tokens.bg-active
+              : ta.has-hover ? Tokens.bg-hover
+              : transparent;
+    border-color: root.selected ? Tokens.status-info-border : transparent;
+
+    animate background { duration: 110ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+        alignment: space-between;
+
+        Text {
+            text: root.label;
+            font-size: Tokens.font-body;
+            font-weight: root.selected ? 600 : 500;
+            vertical-alignment: center;
+            color: root.selected ? Tokens.text-primary : Tokens.text-secondary;
+        }
+
+        if root.badge != "": Rectangle {
+            height: 20px;
+            min-width: 24px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.selected ? Tokens.accent-primary : Tokens.bg-elevated;
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                alignment: center;
+                Text {
+                    text: root.badge;
+                    font-size: Tokens.font-caption;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    color: root.selected ? Tokens.text-on-accent : Tokens.text-secondary;
+                }
+            }
+        }
+    }
+}
+
+export component SegmentButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: Tokens.radius-sm;
+    border-width: 1px;
+    background: root.selected ? Tokens.accent-tint
+              : ta.has-hover ? Tokens.bg-hover
+              : Tokens.bg-input;
+    border-color: root.selected ? Tokens.accent-hover : Tokens.border-subtle;
+
+    animate background { duration: 110ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Tokens.font-caption;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.selected ? Tokens.text-primary : Tokens.text-secondary;
+        }
+    }
+}
+
+export component FieldInput inherits Rectangle {
+    in property <string> placeholder: "";
+    in property <bool> secret: false;
+    in-out property <string> value;
+    callback accepted();
+
+    height: 36px;
+    border-radius: Tokens.radius-sm;
+    border-width: 1px;
+    background: Tokens.bg-input;
+    border-color: ti.has-focus ? Tokens.border-focus : Tokens.border-strong;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: stretch;
+
+        ti := TextInput {
+            text <=> root.value;
+            input-type: root.secret ? InputType.password : InputType.text;
+            font-size: Tokens.font-body;
+            color: Tokens.text-primary;
+            selection-background-color: Tokens.accent-primary;
+            selection-foreground-color: Tokens.text-on-accent;
+            vertical-alignment: center;
+            single-line: true;
+            accepted => { root.accepted(); }
+        }
+    }
+
+    if root.value == "" && root.placeholder != "": Text {
+        x: 11px;
+        width: parent.width - 22px;
+        height: parent.height;
+        text: root.placeholder;
+        font-size: Tokens.font-body;
+        color: Tokens.text-muted;
+        vertical-alignment: center;
+    }
+}
+
+export component PanelCard inherits Rectangle {
+    border-radius: Tokens.radius-md;
+    border-width: 1px;
+    background: Tokens.bg-surface;
+    border-color: Tokens.border-subtle;
+}

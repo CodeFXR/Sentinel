@@ -1,4 +1,5 @@
 /target/
+/crates/sentinel-gui/target/
 /dist/
 **/*.rs.bk
 *.tmp

@@ -321,6 +321,67 @@ fn cli_parser_hardening_rejects_missing_global_values_duplicates_and_mode_mismat
 }
 
 #[test]
+fn desktop_status_sentinel_agent_client_and_sudo_timeout_flags_work() {
+    let desk = Command::new(sentinel_bin())
+        .args(["desktop", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(desk.status.success());
+    let dv: serde_json::Value = serde_json::from_slice(&desk.stdout).unwrap();
+    assert!(dv.get("browsers").is_some());
+    assert!(dv.get("omnissa").is_some());
+
+    let zt_client = Command::new(sentinel_bin())
+        .args([
+            "ssh",
+            "init-client",
+            "--host",
+            "192.168.0.217",
+            "--user",
+            "codefxr",
+            "--remote-sudo",
+            "--sentinel-agent",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(zt_client.status.success());
+    let zv: serde_json::Value = serde_json::from_slice(&zt_client.stdout).unwrap();
+    assert_eq!(zv["ok"], true);
+
+    let sudo_stig = Command::new(sentinel_bin())
+        .args([
+            "ssh",
+            "enable-remote-sudo",
+            "--mode",
+            "local-keys",
+            "--sudo-timeout",
+            "0",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sudo_stig.status.success());
+
+    let sudo_bad_timeout = Command::new(sentinel_bin())
+        .args([
+            "ssh",
+            "enable-remote-sudo",
+            "--mode",
+            "local-keys",
+            "--sudo-timeout",
+            "999",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sudo_bad_timeout.status.code(), Some(2));
+}
+
+#[test]
 fn host_configure_cockpit_and_polkit_dry_runs_succeed() {
     let cfg = Command::new(sentinel_bin())
         .args([

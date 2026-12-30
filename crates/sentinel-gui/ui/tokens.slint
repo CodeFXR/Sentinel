@@ -1,0 +1,68 @@
+// Sentinel Design Tokens (single source of truth for the Slint desktop GUI).
+// Off-black surfaces, high-contrast neutral ink, one calm steel-blue primary accent,
+// strict semantic status colors, full 4-side hairline borders, zero raw hex in views.
+
+export global Tokens {
+    // Surfaces
+    out property <color> bg-canvas: #0d1117;
+    out property <color> bg-rail: #11161e;
+    out property <color> bg-surface: #161c26;
+    out property <color> bg-elevated: #1d2533;
+    out property <color> bg-input: #0f141c;
+    out property <color> bg-hover: #232d3d;
+    out property <color> bg-active: #2a364a;
+    out property <color> bg-scrim: #080b10cc;
+
+    // Hairline borders (full 4-side borders only)
+    out property <color> border-subtle: #263042;
+    out property <color> border-strong: #37455e;
+    out property <color> border-focus: #60a5fa;
+
+    // Ink / text
+    out property <color> text-primary: #e6edf3;
+    out property <color> text-secondary: #9aa7b8;
+    out property <color> text-muted: #6e7b8d;
+    out property <color> text-on-accent: #f8fafc;
+
+    // Intent accents (one primary + semantic status)
+    out property <color> accent-primary: #2563eb;
+    out property <color> accent-hover: #3b82f6;
+    out property <color> accent-active: #1d4ed8;
+    out property <color> accent-tint: #13233a;
+
+    out property <color> status-pass: #22c55e;
+    out property <color> status-pass-bg: #11291c;
+    out property <color> status-pass-border: #1e4d34;
+
+    out property <color> status-warn: #f59e0b;
+    out property <color> status-warn-bg: #2c210e;
+    out property <color> status-warn-border: #594119;
+
+    out property <color> status-danger: #ef4444;
+    out property <color> status-danger-hover: #f87171;
+    out property <color> status-danger-active: #dc2626;
+    out property <color> status-danger-bg: #2f1417;
+    out property <color> status-danger-border: #5e242a;
+
+    out property <color> status-info: #60a5fa;
+    out property <color> status-info-bg: #13233a;
+    out property <color> status-info-border: #23436e;
+
+    // Type scale (display >= 2.5x body 13px -> 33px / 28px)
+    out property <length> font-display: 28px;
+    out property <length> font-heading: 18px;
+    out property <length> font-subhead: 14px;
+    out property <length> font-body: 13px;
+    out property <length> font-caption: 11px;
+
+    // Spacing & radii
+    out property <length> space-xs: 4px;
+    out property <length> space-sm: 8px;
+    out property <length> space-md: 14px;
+    out property <length> space-lg: 20px;
+    out property <length> space-xl: 28px;
+
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 10px;
+    out property <length> radius-lg: 14px;
+}

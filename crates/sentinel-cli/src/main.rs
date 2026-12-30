@@ -4,10 +4,17 @@
 //! Rocky/Alma 9, Ubuntu 22.04/24.04, Debian 12+) and workstations.
 
 use sentinel_core::VERSION;
+use sentinel_core::agent::{
+    AgentConfig, default_agent_socket_path, default_cli_pin_prompt, start_zero_trust_agent,
+};
 use sentinel_core::audit::{AuditSink, AuditVerifyReport};
 use sentinel_core::card::{
     change_card_pin, export_card_certificates, inspect_card, list_readers, query_pin_status,
     read_pin_from_tty,
+};
+use sentinel_core::desktop::{
+    configure_browsers_nss, configure_lock_on_removal, configure_omnissa_horizon,
+    inspect_desktop_status,
 };
 use sentinel_core::doctor::{CheckStatus, run_doctor};
 use sentinel_core::host::{
@@ -18,8 +25,8 @@ use sentinel_core::host::{
 use sentinel_core::platform::{PathLayout, PlatformInfo, detect_platform};
 use sentinel_core::security::constant_time_eq;
 use sentinel_core::ssh::{
-    RemoteSudoBackend, SshKeyMode, disable_remote_sudo, enable_remote_sudo_with_backend,
-    export_ssh_public_keys, init_ssh_client, init_ssh_server,
+    RemoteSudoBackend, SshKeyMode, disable_remote_sudo, enable_remote_sudo_with_options,
+    export_ssh_public_keys, init_ssh_client_with_agent, init_ssh_server,
 };
 use sentinel_core::trust::{
     import_pkcs7_bundle, inspect_pki_bundle, install_crl_bundle, install_system_trust,
@@ -230,22 +237,8 @@ fn main() -> ExitCode {
         "card" => cmd_card(&rest, json_output),
         "ssh" => cmd_ssh(&rest, json_output),
         "host" => cmd_host(&rest, json_output),
-        "desktop" => {
-            if json_output {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "ok": false,
-                        "command": cmd,
-                        "status": "scheduled_phase_3",
-                        "message": "subcommand 'desktop' is scheduled for Phase 3"
-                    })
-                );
-            } else {
-                eprintln!("sentinel: subcommand 'desktop' is scheduled for Phase 3.");
-            }
-            ExitCode::from(2)
-        }
+        "agent" => cmd_agent(&rest, json_output),
+        "desktop" => cmd_desktop(&rest, json_output),
         other => print_usage_error(
             json_output,
             &format!("unknown command '{other}'. Run 'sentinel --help' for usage."),
@@ -507,6 +500,9 @@ fn extract_subcommand(args: &[String]) -> std::result::Result<(String, Vec<Strin
                     | "--p11-uri"
                     | "--p11-timeout"
                     | "--group"
+                    | "--socket"
+                    | "--pin-timeout"
+                    | "--sudo-timeout"
             ) {
                 let Some(next) = args.get(i + 1) else {
                     return Err(format!("flag '{a}' requires a value"));
@@ -1043,13 +1039,20 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
         ),
         "init-client" => parse_args(
             &rest,
-            &["--json", "--dry-run", "--plan", "--remote-sudo"],
+            &[
+                "--json",
+                "--dry-run",
+                "--plan",
+                "--remote-sudo",
+                "--sentinel-agent",
+            ],
             &[
                 "--pki-dir",
                 "--audit-path",
                 "--host",
                 "--user",
                 "--pkcs11-lib",
+                "--socket",
             ],
             0,
         ),
@@ -1062,7 +1065,13 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
         "enable-remote-sudo" => parse_args(
             &rest,
             &["--json", "--dry-run", "--plan"],
-            &["--pki-dir", "--audit-path", "--mode", "--backend"],
+            &[
+                "--pki-dir",
+                "--audit-path",
+                "--mode",
+                "--backend",
+                "--sudo-timeout",
+            ],
             0,
         ),
         "disable-remote-sudo" => parse_args(
@@ -1134,11 +1143,31 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
             let user = parsed.val("--user");
             let pkcs11 = parsed.val("--pkcs11-lib");
             let remote_sudo = parsed.has("--remote-sudo");
+            let identity_agent =
+                if parsed.has("--sentinel-agent") || parsed.val("--socket").is_some() {
+                    Some(
+                        parsed
+                            .val("--socket")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(default_agent_socket_path),
+                    )
+                } else {
+                    None
+                };
             let ssh_dir = std::env::var_os("HOME")
                 .map(|h| PathBuf::from(h).join(".ssh"))
                 .unwrap_or_else(|| PathBuf::from(".ssh"));
 
-            match init_ssh_client(host, user, pkcs11, remote_sudo, &ssh_dir, &audit, dry_run) {
+            match init_ssh_client_with_agent(
+                host,
+                user,
+                pkcs11,
+                remote_sudo,
+                identity_agent.as_deref(),
+                &ssh_dir,
+                &audit,
+                dry_run,
+            ) {
                 Ok(res) => print_ssh_result(&res, json_output),
                 Err(e) => print_error(json_output, &e),
             }
@@ -1151,10 +1180,23 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
             }
         }
         "enable-remote-sudo" => {
+            let sudo_timeout_mins = match parsed.val("--sudo-timeout") {
+                Some(raw) => match raw.parse::<u32>() {
+                    Ok(v) if v <= 60 => Some(v),
+                    _ => {
+                        return print_usage_error(
+                            json_output,
+                            "ssh enable-remote-sudo: --sudo-timeout must be an integer between 0 and 60 minutes",
+                        );
+                    }
+                },
+                None => None,
+            };
             let pam_sudo = Path::new("/etc/pam.d/sudo");
-            match enable_remote_sudo_with_backend(
+            match enable_remote_sudo_with_options(
                 mode,
                 backend,
+                sudo_timeout_mins,
                 &paths.sudoers_dropin,
                 pam_sudo,
                 &audit,
@@ -1505,6 +1547,229 @@ fn print_host_result(res: &HostActionResult, json_output: bool) -> ExitCode {
     }
 }
 
+fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match parse_args(
+        args,
+        &["--json"],
+        &[
+            "--pki-dir",
+            "--audit-path",
+            "--socket",
+            "--pin-timeout",
+            "--pkcs11-lib",
+        ],
+        0,
+    ) {
+        Ok(p) => p,
+        Err(e) => return print_usage_error(json_output, &e),
+    };
+
+    let pin_timeout_secs = match parsed.val("--pin-timeout") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(v) if v <= 3600 => v,
+            _ => {
+                return print_usage_error(
+                    json_output,
+                    "agent: --pin-timeout must be an integer between 0 and 3600 seconds",
+                );
+            }
+        },
+        None => 0,
+    };
+    let socket_path = parsed
+        .val("--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_agent_socket_path);
+    let paths = resolve_paths(&parsed);
+    let audit = AuditSink::new(paths.audit_log);
+    let cfg = AgentConfig {
+        socket_path: socket_path.clone(),
+        pkcs11_lib: parsed.val("--pkcs11-lib").map(str::to_string),
+        pin_timeout_secs,
+    };
+
+    let on_event = Some(
+        std::sync::Arc::new(|ev: sentinel_core::agent::AgentActivityEvent| {
+            eprintln!(
+                "[{}] {} {} ({}) -> {}: {}",
+                ev.timestamp_utc, ev.action, ev.key_label, ev.algorithm, ev.outcome, ev.detail
+            );
+        }) as sentinel_core::agent::ActivityEventFn,
+    );
+
+    let handle = match start_zero_trust_agent(cfg, default_cli_pin_prompt(), on_event, audit) {
+        Ok(h) => h,
+        Err(e) => return print_error(json_output, &e),
+    };
+
+    if json_output {
+        let _ = print_json(&serde_json::json!({
+            "ok": true,
+            "socket": handle.socket_path.to_string_lossy(),
+            "pin_timeout_secs": pin_timeout_secs
+        }));
+    } else {
+        println!(
+            "Sentinel Zero Trust PKCS#11 SSH Agent listening on {}",
+            handle.socket_path.display()
+        );
+        println!(
+            "  PIN Policy: {}",
+            if pin_timeout_secs == 0 {
+                "STRICT ZERO TRUST (prompt CAC PIN on every SSH login and every sudo)".to_string()
+            } else {
+                format!("cache CAC PIN in mlocked PinBuffer for {pin_timeout_secs}s")
+            }
+        );
+        println!(
+            "  Use with:   export SSH_AUTH_SOCK={}",
+            handle.socket_path.display()
+        );
+        println!(
+            "  Or pin per host: sentinel ssh init-client --host <ip> --remote-sudo --sentinel-agent"
+        );
+        println!("Press Ctrl+C to stop and scrub agent state.");
+    }
+
+    // Wait cleanly until terminated by Ctrl+C / SIGTERM.
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
+    if wants_help(args) {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    let (sub, rest) = match extract_subcommand(args) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = if e == "missing subcommand" {
+                "desktop: expected 'status', 'browsers', 'omnissa', or 'lock-on-removal'"
+                    .to_string()
+            } else {
+                format!("desktop: {e}")
+            };
+            return print_usage_error(json_output, &msg);
+        }
+    };
+
+    let parsed = match sub.as_str() {
+        "status" => parse_args(&rest, &["--json"], &["--pki-dir", "--audit-path"], 0),
+        "browsers" | "omnissa" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan"],
+            &["--pki-dir", "--audit-path"],
+            0,
+        ),
+        "lock-on-removal" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan", "--disable"],
+            &["--pki-dir", "--audit-path"],
+            0,
+        ),
+        other => {
+            return print_usage_error(json_output, &format!("desktop: unknown action '{other}'"));
+        }
+    };
+    let parsed = match parsed {
+        Ok(p) => p,
+        Err(e) => return print_usage_error(json_output, &e),
+    };
+
+    let dry_run = parsed.has("--dry-run") || parsed.has("--plan");
+    let paths = resolve_paths(&parsed);
+    let audit = AuditSink::new(paths.audit_log);
+    let home_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    match sub.as_str() {
+        "status" => {
+            let rep = inspect_desktop_status(&home_dir);
+            if json_output {
+                print_json(&rep)
+            } else {
+                println!(
+                    "PKCS#11 Module: {}",
+                    rep.pkcs11_module.as_deref().unwrap_or("not found")
+                );
+                println!(
+                    "NSS Tools:      certutil={} modutil={}",
+                    rep.certutil_available, rep.modutil_available
+                );
+                println!("Browsers ({}):", rep.browsers.len());
+                for b in &rep.browsers {
+                    println!(
+                        "  - {} ({}) | pkcs11={} dod_roots={}",
+                        b.browser, b.db_path, b.pkcs11_registered, b.dod_roots_present
+                    );
+                }
+                println!("Omnissa:        {}", rep.omnissa.detail);
+                println!(
+                    "Lock on Remove: {} ({}, desktop={})",
+                    if rep.lock_on_removal.enabled {
+                        "ENABLED"
+                    } else {
+                        "disabled"
+                    },
+                    rep.lock_on_removal.current_value,
+                    rep.lock_on_removal.desktop_env
+                );
+                ExitCode::SUCCESS
+            }
+        }
+        "browsers" => {
+            let roots_dir = paths.pki_dir.join("dod").join("roots");
+            match configure_browsers_nss(&home_dir, &roots_dir, &audit, dry_run) {
+                Ok(res) => {
+                    if json_output {
+                        print_json(&res)
+                    } else {
+                        println!("{}", res.message);
+                        for w in &res.warnings {
+                            eprintln!("  WARNING: {w}");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        "omnissa" => match configure_omnissa_horizon(&audit, dry_run) {
+            Ok(res) => {
+                if json_output {
+                    print_json(&res)
+                } else {
+                    println!("{}", res.message);
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => print_error(json_output, &e),
+        },
+        "lock-on-removal" => {
+            let enable = !parsed.has("--disable");
+            match configure_lock_on_removal(enable, &audit, dry_run) {
+                Ok(res) => {
+                    if json_output {
+                        print_json(&res)
+                    } else {
+                        println!("{}", res.message);
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        _ => ExitCode::from(2),
+    }
+}
+
 fn print_help() {
     println!(
         "Sentinel {VERSION} (AGPL-3.0) - DoD CAC/PIV Enterprise Tooling for Linux\n\
@@ -1512,7 +1777,7 @@ fn print_help() {
          USAGE:\n\
            sentinel <COMMAND> [SUBCOMMAND] [OPTIONS]\n\
          \n\
-         ACTIVE COMMANDS (Phase 1 & Phase 2):\n\
+         COMMANDS:\n\
            status                     Show platform, FIPS posture, FHS paths, and audit status\n\
            doctor                     14-check host audit (PKI, pcscd, Polkit, OpenSC, SSH, SSSD, Cockpit, audit)\n\
            audit status|verify        Verify Dread Ledger hash-chained security audit integrity\n\
@@ -1527,9 +1792,9 @@ fn print_help() {
            card pin-status            Non-destructively query smart card PIN retry counter\n\
            card pin-change            Interactively change smart card PIN via page-isolated PinBuffer\n\
            ssh export-key             Export OpenSSH public keys from inserted CAC via PKCS#11\n\
-           ssh init-client            Write host-scoped ~/.ssh/config.d CAC config (--host, --remote-sudo)\n\
+           ssh init-client            Write host-scoped ~/.ssh/config.d CAC config (--host, --remote-sudo, --sentinel-agent)\n\
            ssh init-server            Write sshd -t/-T validated /etc/ssh/sshd_config.d/05-sentinel-cac.conf\n\
-           ssh enable-remote-sudo     Configure visudo-checked sudoers + pam_ssh_agent_auth or pam_rssh (--backend)\n\
+           ssh enable-remote-sudo     Configure visudo-checked sudoers + pam_ssh_agent_auth or pam_rssh (--backend, --sudo-timeout)\n\
            ssh disable-remote-sudo    Symmetrically revert Sentinel remote sudo drop-in and PAM block\n\
            host configure             Configure AD/IdM/local SSSD + PAM logon with auto-rollback (--mode, --no-restart)\n\
            host rollback              Symmetrically remove Sentinel SSSD drop-in and PAM smart card features (--no-restart)\n\
@@ -1538,9 +1803,9 @@ fn print_help() {
            host disable-cockpit-cac   Remove Sentinel Cockpit CAC settings cleanly (--restore-passwords)\n\
            host polkit-pcsc           Install scoped Polkit PC/SC access rule (--group <group>)\n\
            host polkit-pcsc-rollback  Remove Sentinel Polkit PC/SC access rule\n\
-         \n\
-         SCHEDULED COMMANDS (Phase 3):\n\
-           desktop                    Browser, Omnissa Horizon Client, and lock-on-removal setup\n\
+           agent                      Run Zero Trust PKCS#11 SSH agent (--pin-timeout 0|<secs>, --socket)\n\
+           desktop status|browsers|omnissa|lock-on-removal\n\
+                                      Workstation browser NSS, Omnissa Horizon, and lock-on-removal setup\n\
          \n\
          GLOBAL OPTIONS:\n\
            --json                     Emit machine-readable JSON output\n\
