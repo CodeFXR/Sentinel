@@ -7,4 +7,4 @@ Icon=sentinel-gui
 Terminal=false
 Categories=Security;System;Utility;
 StartupWMClass=sentinel-gui
-StartupNotify=true
+StartupNotify=false
