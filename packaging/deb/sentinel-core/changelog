@@ -1,7 +1,0 @@
-sentinel-core (0.1.0~rc.1-1) unstable; urgency=medium
-
-  * First pre-release: DoD PKI lifecycle, PC/SC card/PIN tools, Zero Trust
-    PKCS#11 SSH agent, pam_rssh and pam_ssh_agent_auth remote sudo, SSSD/PAM/GDM
-    smart card auto-detection, Cockpit CAC, Polkit PC/SC, and audit chain.
-
- -- CodeFXR <support@codefxr.com>  Thu, 31 Dec 2026 00:30:00 -0700

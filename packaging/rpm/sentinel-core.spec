@@ -15,10 +15,12 @@ BuildRequires:  rust >= 1.85
 Requires:       glibc
 Requires:       openssl
 Recommends:     sentinel-dod-pki
+Recommends:     pcsc-lite
+Recommends:     pcsc-lite-libs
 Recommends:     opensc
 Recommends:     p11-kit
-Recommends:     pcsc-lite
 Recommends:     sssd
+Recommends:     ca-certificates
 
 %description
 Sentinel Core provides the headless native Rust CLI (`sentinel`) for DoD Common

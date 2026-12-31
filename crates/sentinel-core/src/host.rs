@@ -1042,7 +1042,7 @@ pub fn configure_host_logon(
         warnings.push(msg);
     }
 
-    // Lockout interlocks for --require-smartcard (AxL P0 #6) — evaluated even before writing!
+    // Lockout interlocks for --require-smartcard (AxL P0 #6), evaluated before writing.
     if opts.enforcement == PamEnforcement::Required && !opts.dry_run {
         if opts.no_restart {
             let msg = "refusing --require-smartcard combined with --no-restart: PAM enforcement must not be enabled without restarting and verifying SSSD";

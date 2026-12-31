@@ -14,68 +14,88 @@
   <p>
     <a href="#install">Install</a> &middot;
     <a href="#quick-start">Quick Start</a> &middot;
-    <a href="#workstation-app">Workstation App</a> &middot;
+    <a href="#limitations-and-rollback">Limitations &amp; Rollback</a> &middot;
+    <a href="SECURITY.md">Security</a> &middot;
     <a href="https://github.com/CodeFXR/Sentinel/releases">Releases</a>
   </p>
 </div>
 
 ---
 
-Sentinel brings DoD CAC and PIV smart card sign-in to Linux workstations and servers. It handles DoD certificate trust, local and domain OS login, browser smart card setup, and per-action CAC PIN prompts for SSH and remote `sudo`.
+Sentinel configures DoD CAC and PIV smart card login on Linux workstations and headless servers. It manages DoD CA trust anchors, SSSD and PAM login rules, browser PKCS#11 modules, and an optional SSH signing agent that prompts for your CAC PIN on your workstation before signing SSH logins or remote `sudo` challenges.
 
-- **Workstation login and lock screen:** Configures SSSD, PAM, and GDM smart card auto-detection with password fallback, plus automatic screen lock when you pull your card.
-- **Zero Trust SSH and remote `sudo`:** Prompts for your CAC PIN directly on your workstation before signing each SSH login or remote `sudo` command, with optional per-server timers.
-- **Desktop app and background agent:** Native desktop app to view your card and certificates, toggle the background `systemd --user` agent, and configure Firefox and Chromium browsers.
-- **Headless server CLI:** Pure-Rust `sentinel` binary with zero desktop dependencies for configuring DoD trust stores, OpenSSH, `pam_rssh` / `pam_ssh_agent_auth`, SSSD, Cockpit, and diagnostics.
+The `sentinel-core` binary is written in Rust with zero desktop GUI dependencies. At runtime it orchestrates standard system utilities (`openssl`, `pcscd`, `opensc`, `sssd`, `sshd`, `sudo`, and `authselect` or `pam-auth-update`) and dynamically loads system-owned OpenSC PKCS#11 and OpenSSL `libcrypto` shared libraries.
 
-*Supported platforms: RHEL 9/10, Rocky Linux 9/10, AlmaLinux 9/10, Fedora 40+, Ubuntu 22.04/24.04/26.04 LTS, and Debian 12+.*
-
----
+Automated CI tests package installs and smoke checks on Rocky Linux 9 and Ubuntu 24.04 (`x86_64`). Code paths also target RHEL 9/10, Rocky Linux 10, AlmaLinux 9/10, Fedora 40+, Ubuntu 22.04/26.04, and Debian 12+, though those releases are not yet tested automatically in CI.
 
 <a id="install"></a>
 ## Install
 
-Download RPM, DEB, or tarball packages from [GitHub Releases](https://github.com/CodeFXR/Sentinel/releases):
+Download packages, `SHA256SUMS`, and `SHA256SUMS.sigstore.json` from [GitHub Releases](https://github.com/CodeFXR/Sentinel/releases).
 
 | Package | Install on | Role |
 | --- | --- | --- |
-| **`sentinel-dod-pki`** | Servers and workstations | Versioned DoD Root and Intermediate CA certificate bundle (`noarch` / `all`) |
-| **`sentinel-core`** | Servers and workstations | Headless `sentinel` CLI for trust, card/PIN tools, SSH, remote `sudo`, SSSD/PAM logon, and `doctor` |
-| **`sentinel`** | Workstations *(optional)* | Native desktop app (`sentinel-gui`), app launcher, and icons |
+| `sentinel-dod-pki` | Servers and workstations | Versioned DoD Root and Intermediate CA certificate bundle (`noarch` / `all`) |
+| `sentinel-core` | Servers and workstations | Headless `sentinel` CLI for trust, card/PIN tools, SSH, remote `sudo`, SSSD/PAM logon, and `doctor` |
+| `sentinel` | Workstations (optional) | Native desktop app (`sentinel-gui`), desktop launcher, and icons |
+
+### Verify before installing
+
+Local RPM and DEB packages are not yet GPG-signed by a distribution repository. Always verify `SHA256SUMS` against the pinned GitHub Actions Cosign identity and check file hashes before running `dnf` or `apt` as root:
+
+```bash
+TAG="v0.1.0-rc.1"
+
+cosign verify-blob \
+  --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/CodeFXR/Sentinel/.github/workflows/release.yml@refs/tags/${TAG}" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  SHA256SUMS
+
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+### Install packages
 
 Fedora, RHEL, Rocky, and AlmaLinux:
 
 ```bash
-sudo dnf install ./sentinel-dod-pki-2026.12.29-1.el9.noarch.rpm \
-                 ./sentinel-core-0.1.0~rc.1-1.el9.x86_64.rpm \
-                 ./sentinel-0.1.0~rc.1-1.el9.x86_64.rpm
+sudo dnf install ./sentinel-dod-pki-*.rpm \
+                 ./sentinel-core-*.rpm \
+                 ./sentinel-0.*.rpm
 ```
 
 Ubuntu and Debian:
 
 ```bash
-sudo apt install ./sentinel-dod-pki_2026.12.29-1_all.deb \
-                 ./sentinel-core_0.1.0~rc.1-1_amd64.deb \
-                 ./sentinel_0.1.0~rc.1-1_amd64.deb
+sudo apt install ./sentinel-dod-pki_*.deb \
+                 ./sentinel-core_*.deb \
+                 ./sentinel_*.deb
 ```
 
 On headless servers, install only `sentinel-dod-pki` and `sentinel-core`.
 
----
-
 <a id="quick-start"></a>
-## Quick Start
+## Quick start
 
-**Workstation:**
+### Workstation
+
+Install the DoD trust anchors, check your card, configure local smart card login, start the strict timeout-0 background agent, and route a trusted server through it:
 
 ```bash
 sudo sentinel trust install --sssd-ca-db
-sentinel card info
+sentinel card info --show-ids
 sudo sentinel host configure --mode local --user "$USER" --edipi <10-digit-EDIPI>
+sentinel desktop autostart-enable --pin-timeout 0
+sentinel ssh init-client --host <server-ip> --user <admin> --remote-sudo --sentinel-agent
 sentinel-gui
 ```
 
-**Headless server:**
+Routing a host with `--remote-sudo` adds `ForwardAgent yes` scoped to that specific host entry in `~/.ssh/config.d/`. Only route servers you trust and keep the agent timer at `0` so a compromised remote host cannot silently reuse a cached PIN.
+
+### Headless server
+
+Install the DoD trust store, configure OpenSSH public key authentication, enable remote CAC `sudo` (which defaults to `Defaults timestamp_timeout=0` so every `sudo` command requests a fresh signature), and verify the host:
 
 ```bash
 sudo sentinel trust install --sssd-ca-db
@@ -84,12 +104,29 @@ sudo sentinel ssh enable-remote-sudo --mode local-keys
 sentinel doctor
 ```
 
----
+Provision each administrator's CAC public key as root under `/etc/ssh/authorized_keys/<user>` (`0755` directory, `0644` file, owned by `root:root`) when using `--mode local-keys`, or use `--mode sssd` on AD/IdM-joined hosts.
 
-<a id="workstation-app"></a>
-## Workstation App
+## Workstation app
 
-Launch **Sentinel** from your application menu (or run `sentinel-gui`) to inspect your card identity, certificates, and recent SSH signing activity. Open **Admin Tools** inside the app to enable the auto-start background agent, route remote servers through Sentinel, configure browser smart card support, or toggle lock-on-removal.
+Open **Sentinel** from your application menu or run `sentinel-gui` to inspect your card status, certificates, and recent signing activity. Open **Admin Tools** inside the app to manage the background `systemd --user` agent, route SSH servers, register native browser NSS databases, or toggle lock-on-removal.
+
+<a id="limitations-and-rollback"></a>
+## Limitations and rollback
+
+- Per-action CAC PIN prompts apply when connections are routed through Sentinel's SSH agent at timeout `0` and remote `sudo` keeps `timestamp_timeout=0`. If you raise the agent timer above `0`, PIN caching is strictly keyed to OpenSSH `session-bind@openssh.com` verified hostkeys; unbound connections always prompt.
+- Zero-click GDM smart card auto-detection applies to RHEL and Fedora local optional configurations. AD and IdM hosts use GDM switchable authentication where supported by the desktop shell.
+- Lock-on-removal is opt-in and targets GNOME and KDE desktop sessions.
+- Browser NSS setup applies to native Firefox and Chromium-family profiles. Snap and Flatpak Firefox sandboxes cannot load host PKCS#11 modules directly.
+- See [SECURITY.md](SECURITY.md) for the threat model, same-UID local adversary limits, and vulnerability reporting process.
+
+To revert changes made by Sentinel:
+
+```bash
+sudo sentinel host rollback
+sudo sentinel trust rollback
+sudo sentinel ssh disable-remote-sudo
+sentinel desktop remove-browsers
+```
 
 ---
 
