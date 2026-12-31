@@ -84,9 +84,11 @@ export component PinChallengeDialog inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 Image {
-                    source: @image-url("../../../assets/icons/sentinel-64.png");
-                    width: 24px;
-                    height: 24px;
+                    source: (1px / 1phx) <= 1.25
+                        ? @image-url("../../../assets/icons/sentinel-32.png")
+                        : @image-url("../../../assets/icons/sentinel-64.png");
+                    width: 32px;
+                    height: 32px;
                     image-fit: contain;
                     image-rendering: smooth;
                     y: (parent.height - self.height) / 2;
@@ -278,9 +280,11 @@ export component SentinelApp inherits Window {
                     HorizontalLayout {
                         alignment: space-between;
                         Image {
-                            source: @image-url("../../../assets/icons/sentinel-64.png");
-                            width: 30px;
-                            height: 30px;
+                            source: (1px / 1phx) <= 1.25
+                                ? @image-url("../../../assets/icons/sentinel-48.png")
+                                : @image-url("../../../assets/icons/sentinel-96.png");
+                            width: 48px;
+                            height: 48px;
                             image-fit: contain;
                             image-rendering: smooth;
                             y: (parent.height - self.height) / 2;
@@ -342,16 +346,18 @@ export component SentinelApp inherits Window {
                     padding: Tokens.space-md;
                     spacing: 6px;
 
-                    // Brand header: crisp Sentinel emblem only (title bar already displays "Sentinel")
+                    // Brand header: large 1:1 HiDPI-matched Sentinel emblem (no repeated text)
                     HorizontalLayout {
-                        padding-top: 6px;
+                        padding-top: 8px;
                         padding-bottom: 14px;
                         alignment: center;
 
                         Image {
-                            source: @image-url("../../../assets/icons/sentinel-128.png");
-                            width: 52px;
-                            height: 52px;
+                            source: (1px / 1phx) <= 1.25
+                                ? @image-url("../../../assets/icons/sentinel-128.png")
+                                : @image-url("../../../assets/icons/sentinel-256.png");
+                            width: 128px;
+                            height: 128px;
                             image-fit: contain;
                             image-rendering: smooth;
                         }
