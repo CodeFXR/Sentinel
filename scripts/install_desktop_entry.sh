@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install Sentinel desktop launcher and icon into the current user's XDG directories
-# so GNOME/KDE Wayland displays the real Sentinel icon in the dock and application grid.
+# Install Sentinel desktop launcher and multi-size Lanczos icons into the current
+# user's XDG directories so GNOME/KDE Wayland displays a crisp Sentinel dock icon.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,11 +11,18 @@ if [ ! -x "${BIN_PATH}" ]; then
     exit 1
 fi
 
-ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
 APP_DIR="${HOME}/.local/share/applications"
+mkdir -p "${APP_DIR}"
 
-mkdir -p "${ICON_DIR}" "${APP_DIR}"
-install -m 0644 "${REPO_ROOT}/assets/sentinel.png" "${ICON_DIR}/sentinel.png"
+for sz in 48 64 128 256; do
+    ICON_DIR="${HOME}/.local/share/icons/hicolor/${sz}x${sz}/apps"
+    mkdir -p "${ICON_DIR}"
+    SRC_ICON="${REPO_ROOT}/assets/icons/sentinel-${sz}.png"
+    if [ ! -f "${SRC_ICON}" ]; then
+        SRC_ICON="${REPO_ROOT}/assets/sentinel.png"
+    fi
+    install -m 0644 "${SRC_ICON}" "${ICON_DIR}/sentinel.png"
+done
 
 cat > "${APP_DIR}/sentinel-gui.desktop" <<EOF
 [Desktop Entry]
@@ -39,4 +46,4 @@ if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
 fi
 
-echo "Installed Sentinel desktop entry (${APP_DIR}/sentinel-gui.desktop) and icon (${ICON_DIR}/sentinel.png)."
+echo "Installed Sentinel desktop entry (${APP_DIR}/sentinel-gui.desktop) and multi-size hicolor icons (48/64/128/256)."

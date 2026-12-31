@@ -46,7 +46,7 @@ export struct BrowserRow {
 // Standalone compact Zero Trust CAC PIN window (fallback when OS system pinentry is absent).
 export component PinChallengeDialog inherits Window {
     title: "Sentinel";
-    icon: @image-url("../../../assets/sentinel.png");
+    icon: @image-url("../../../assets/icons/sentinel-256.png");
     default-font-family: "DejaVu Sans";
     always-on-top: true;
     preferred-width: 400px;
@@ -84,9 +84,11 @@ export component PinChallengeDialog inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 Image {
-                    source: @image-url("../../../assets/sentinel.png");
-                    width: 20px;
-                    height: 20px;
+                    source: @image-url("../../../assets/icons/sentinel-64.png");
+                    width: 24px;
+                    height: 24px;
+                    image-fit: contain;
+                    image-rendering: smooth;
                     y: (parent.height - self.height) / 2;
                 }
                 Text {
@@ -163,7 +165,7 @@ export component PinChallengeDialog inherits Window {
 
 export component SentinelApp inherits Window {
     title: "Sentinel";
-    icon: @image-url("../../../assets/sentinel.png");
+    icon: @image-url("../../../assets/icons/sentinel-256.png");
     default-font-family: "DejaVu Sans";
     preferred-width: 960px;
     preferred-height: 640px;
@@ -273,26 +275,18 @@ export component SentinelApp inherits Window {
                 padding: 10px;
                 spacing: 8px;
 
-                HorizontalLayout {
-                    alignment: space-between;
                     HorizontalLayout {
-                        spacing: 8px;
+                        alignment: space-between;
                         Image {
-                            source: @image-url("../../../assets/sentinel.png");
-                            width: 24px;
-                            height: 24px;
+                            source: @image-url("../../../assets/icons/sentinel-64.png");
+                            width: 30px;
+                            height: 30px;
+                            image-fit: contain;
+                            image-rendering: smooth;
                             y: (parent.height - self.height) / 2;
                         }
-                        Text {
-                            text: "Sentinel";
-                            font-size: 15px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                            color: Tokens.text-primary;
-                        }
-                    }
 
-                    HorizontalLayout {
+                        HorizontalLayout {
                         spacing: 6px;
                         StatusPill {
                             label: root.card-present ? "Card In" : "No Card";
@@ -316,7 +310,7 @@ export component SentinelApp inherits Window {
 
                 if root.admin-mode: HorizontalLayout {
                     spacing: 6px;
-                    SegmentButton { label: "Server Routing"; selected: root.active-tab == 3; clicked => { root.active-tab = 3; } }
+                    SegmentButton { label: "Zero Trust & SSH"; selected: root.active-tab == 3; clicked => { root.active-tab = 3; } }
                     SegmentButton { label: "Workstation"; selected: root.active-tab == 4; clicked => { root.active-tab = 4; } }
                     SegmentButton { label: "Diagnostics"; selected: root.active-tab == 5; clicked => { root.active-tab = 5; } }
                 }
@@ -348,26 +342,18 @@ export component SentinelApp inherits Window {
                     padding: Tokens.space-md;
                     spacing: 6px;
 
-                    // Brand header: Sentinel icon + "Sentinel" only
+                    // Brand header: crisp Sentinel emblem only (title bar already displays "Sentinel")
                     HorizontalLayout {
-                        padding-top: 2px;
-                        padding-bottom: 12px;
-                        spacing: 10px;
-                        alignment: start;
+                        padding-top: 6px;
+                        padding-bottom: 14px;
+                        alignment: center;
 
                         Image {
-                            source: @image-url("../../../assets/sentinel.png");
-                            width: 28px;
-                            height: 28px;
-                            y: (parent.height - self.height) / 2;
-                        }
-
-                        Text {
-                            text: "Sentinel";
-                            font-size: 16px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                            color: Tokens.text-primary;
+                            source: @image-url("../../../assets/icons/sentinel-128.png");
+                            width: 52px;
+                            height: 52px;
+                            image-fit: contain;
+                            image-rendering: smooth;
                         }
                     }
 
@@ -403,7 +389,7 @@ export component SentinelApp inherits Window {
                         }
 
                         NavItem {
-                            label: "Server Routing";
+                            label: "Zero Trust & SSH";
                             selected: root.active-tab == 3;
                             clicked => { root.active-tab = 3; }
                         }
@@ -592,7 +578,7 @@ export component SentinelApp inherits Window {
                             }
                         }
 
-                        // Background Zero Trust PIN Protection Panel
+                        // Read-only Card Details (Zero Trust Agent controls live under Admin Tools)
                         PanelCard {
                             VerticalLayout {
                                 padding: Tokens.space-md;
@@ -601,62 +587,40 @@ export component SentinelApp inherits Window {
                                 HorizontalLayout {
                                     alignment: space-between;
                                     spacing: 8px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        Text {
-                                            text: "Zero Trust PIN Protection";
-                                            font-size: Tokens.font-subhead;
-                                            font-weight: 600;
-                                            color: Tokens.text-primary;
-                                        }
-                                        Text {
-                                            text: root.system-prompter-active
-                                                ? "System-priority PIN dialog active (pops over terminals automatically)."
-                                                : "Standalone PIN dialog active.";
-                                            font-size: Tokens.font-caption;
-                                            color: Tokens.text-secondary;
-                                            wrap: word-wrap;
-                                        }
+                                    Text {
+                                        text: "Card Details";
+                                        font-size: Tokens.font-subhead;
+                                        font-weight: 600;
+                                        color: Tokens.text-primary;
                                     }
                                     StatusPill {
-                                        label: root.agent-running ? "Active" : "Stopped";
+                                        label: root.agent-running ? "Protection Active" : "Protection Inactive";
                                         tone: root.agent-running ? "pass" : "neutral";
-                                        y: 2px;
                                     }
                                 }
 
                                 HorizontalLayout {
-                                    spacing: 6px;
-                                    SegmentButton {
-                                        label: "Every Action (0s)";
-                                        selected: root.agent-pin-timeout == 0;
-                                        clicked => { root.set-agent-timeout(0); }
+                                    spacing: Tokens.space-lg;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 3px;
+                                        Text { text: "Applet"; font-size: Tokens.font-caption; color: Tokens.text-muted; }
+                                        Text { text: root.applet-text; font-size: 14px; font-weight: 600; color: Tokens.text-primary; overflow: elide; }
                                     }
-                                    SegmentButton {
-                                        label: "1 Min (60s)";
-                                        selected: root.agent-pin-timeout == 60;
-                                        clicked => { root.set-agent-timeout(60); }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 3px;
+                                        Text { text: "Retired Keys"; font-size: Tokens.font-caption; color: Tokens.text-muted; }
+                                        Text { text: root.retired-key-count + ""; font-size: 14px; font-weight: 600; color: Tokens.text-primary; }
                                     }
-                                    SegmentButton {
-                                        label: "5 Min (300s)";
-                                        selected: root.agent-pin-timeout == 300;
-                                        clicked => { root.set-agent-timeout(300); }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    ActionButton {
-                                        label: root.agent-running ? "Stop Agent" : "Start Agent";
-                                        variant: root.agent-running ? "destructive" : "primary";
-                                        clicked => { root.toggle-agent(); }
-                                    }
-                                    ActionButton {
-                                        label: "Lock Card Now";
-                                        variant: "secondary";
-                                        enabled: root.agent-running;
-                                        clicked => { root.lock-agent-now(); }
+                                    VerticalLayout {
+                                        horizontal-stretch: 2;
+                                        min-width: 0px;
+                                        spacing: 3px;
+                                        Text { text: "CHUID GUID"; font-size: Tokens.font-caption; color: Tokens.text-muted; }
+                                        Text { text: root.guid-text; font-size: 13px; font-weight: 500; color: Tokens.text-secondary; overflow: elide; }
                                     }
                                 }
                             }
@@ -809,22 +773,100 @@ export component SentinelApp inherits Window {
                     }
 
                     // ============================================================
-                    // TAB 3 (ADMIN): SERVER SSH ROUTING
+                    // TAB 3 (ADMIN): ZERO TRUST AGENT & SERVER SSH ROUTING
                     // ============================================================
                     if root.active-tab == 3: VerticalLayout {
                         spacing: Tokens.space-md;
 
                         Text {
-                            text: "Server SSH Routing";
+                            text: "Zero Trust & SSH";
                             font-size: root.narrow ? 22px : Tokens.font-display;
                             font-weight: 700;
                             color: Tokens.text-primary;
+                        }
+
+                        // Zero Trust Agent Controls (Admin Tools only)
+                        PanelCard {
+                            VerticalLayout {
+                                padding: Tokens.space-md;
+                                spacing: Tokens.space-md;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+                                        Text {
+                                            text: "Zero Trust PKCS#11 Agent";
+                                            font-size: Tokens.font-subhead;
+                                            font-weight: 600;
+                                            color: Tokens.text-primary;
+                                        }
+                                        Text {
+                                            text: root.system-prompter-active
+                                                ? "Using GNOME/KDE system prompter (takes focus over terminals)."
+                                                : "Using standalone Sentinel PIN dialog.";
+                                            font-size: Tokens.font-caption;
+                                            color: Tokens.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    StatusPill {
+                                        label: root.agent-running ? "Active" : "Stopped";
+                                        tone: root.agent-running ? "pass" : "neutral";
+                                        y: 2px;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    SegmentButton {
+                                        label: "Every Action (0s)";
+                                        selected: root.agent-pin-timeout == 0;
+                                        clicked => { root.set-agent-timeout(0); }
+                                    }
+                                    SegmentButton {
+                                        label: "1 Min (60s)";
+                                        selected: root.agent-pin-timeout == 60;
+                                        clicked => { root.set-agent-timeout(60); }
+                                    }
+                                    SegmentButton {
+                                        label: "5 Min (300s)";
+                                        selected: root.agent-pin-timeout == 300;
+                                        clicked => { root.set-agent-timeout(300); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    ActionButton {
+                                        label: root.agent-running ? "Stop Agent" : "Start Agent";
+                                        variant: root.agent-running ? "destructive" : "primary";
+                                        clicked => { root.toggle-agent(); }
+                                    }
+                                    ActionButton {
+                                        label: "Lock Card Now";
+                                        variant: "secondary";
+                                        enabled: root.agent-running;
+                                        clicked => { root.lock-agent-now(); }
+                                    }
+                                }
+                            }
                         }
 
                         PanelCard {
                             VerticalLayout {
                                 padding: Tokens.space-md;
                                 spacing: Tokens.space-sm;
+
+                                Text {
+                                    text: "Server SSH Routing";
+                                    font-size: Tokens.font-subhead;
+                                    font-weight: 600;
+                                    color: Tokens.text-primary;
+                                }
 
                                 Text {
                                     text: "Agent Socket: " + root.agent-socket;
