@@ -50,14 +50,15 @@ export component PinChallengeDialog inherits Window {
     default-font-family: "DejaVu Sans";
     always-on-top: true;
     preferred-width: 400px;
-    preferred-height: 204px;
+    preferred-height: 212px;
     min-width: 360px;
-    max-height: 260px;
+    max-height: 280px;
     background: Tokens.bg-surface;
 
     in-out property <string> key-label: "PIV Authentication";
     in-out property <string> algorithm: "rsa-sha2-256";
     in-out property <string> target-host: "";
+    in-out property <bool> is-forwarded: false;
     in-out property <string> warning-text: "";
     in-out property <string> pin-value: "";
     in-out property <int> pin-dots: 0;
@@ -110,12 +111,16 @@ export component PinChallengeDialog inherits Window {
         }
 
         Text {
-            text: root.target-host != ""
-                ? "Sign SSH / sudo on " + root.target-host + " with " + root.key-label
-                : "Sign SSH / sudo challenge with " + root.key-label;
+            text: root.is-forwarded
+                ? (root.target-host != ""
+                    ? "Sign FORWARDED SSH / sudo on " + root.target-host + " with " + root.key-label
+                    : "Sign FORWARDED SSH / sudo challenge with " + root.key-label)
+                : (root.target-host != ""
+                    ? "Sign SSH / sudo on " + root.target-host + " with " + root.key-label
+                    : "Sign SSH / sudo challenge with " + root.key-label);
             font-size: Tokens.font-caption;
             color: Tokens.text-secondary;
-            overflow: elide;
+            wrap: word-wrap;
         }
 
         if root.warning-text != "": Rectangle {
@@ -208,9 +213,14 @@ export component SentinelApp inherits Window {
 
     // Zero Trust SSH Agent state
     in-out property <bool> agent-running: false;
+    in-out property <bool> agent-attached-service: false;
     in-out property <string> agent-socket: "";
     in-out property <int> agent-pin-timeout: 0;
     in-out property <bool> system-prompter-active: false;
+    in-out property <bool> autostart-enabled: false;
+    in-out property <bool> autostart-active: false;
+    in-out property <string> autostart-detail: "Checking background user service...";
+    in-out property <bool> toggling-autostart: false;
     in-out property <[ActivityRow]> agent-events: [];
     in-out property <string> ssh-host-input: "";
     in-out property <string> ssh-user-input: "";
@@ -229,6 +239,9 @@ export component SentinelApp inherits Window {
     in-out property <bool> omnissa-installed: false;
     in-out property <bool> lock-on-removal-enabled: false;
     in-out property <string> lock-on-removal-detail: "-";
+    in-out property <bool> os-logon-enabled: false;
+    in-out property <bool> os-logon-required: false;
+    in-out property <string> os-logon-summary: "Not scanned yet";
     in-out property <bool> configuring-browsers: false;
     in-out property <bool> toggling-lock: false;
     in-out property <string> platform-pretty: "Linux";
@@ -242,6 +255,7 @@ export component SentinelApp inherits Window {
 
     // Change PIN modal (available in Admin Tools)
     in-out property <bool> change-pin-open: false;
+    in-out property <bool> changing-pin: false;
     in-out property <string> old-pin-input: "";
     in-out property <int> old-pin-dots: 0;
     in-out property <string> new-pin-input: "";
@@ -256,6 +270,7 @@ export component SentinelApp inherits Window {
     callback toggle-admin-mode();
     callback export-ssh-keys();
     callback toggle-agent();
+    callback toggle-autostart();
     callback set-agent-timeout(int);
     callback lock-agent-now();
     callback configure-zt-ssh-host(string, string);
@@ -674,7 +689,7 @@ export component SentinelApp inherits Window {
                                 color: Tokens.text-primary;
                             }
                             ActionButton {
-                                label: "Reload";
+                                label: root.loading-card ? "Reading..." : "Reload";
                                 variant: "secondary";
                                 busy: root.loading-card;
                                 clicked => { root.refresh-card(); }
@@ -846,7 +861,9 @@ export component SentinelApp inherits Window {
                                         }
                                     }
                                     StatusPill {
-                                        label: root.agent-running ? "Active" : "Stopped";
+                                        label: root.agent-running
+                                            ? (root.agent-attached-service ? "Background Service" : "Active")
+                                            : "Stopped";
                                         tone: root.agent-running ? "pass" : "neutral";
                                         y: 2px;
                                     }
@@ -884,6 +901,54 @@ export component SentinelApp inherits Window {
                                         enabled: root.agent-running;
                                         clicked => { root.lock-agent-now(); }
                                     }
+                                }
+                            }
+                        }
+
+                        // Background ActivClient systemd --user Service Panel
+                        PanelCard {
+                            VerticalLayout {
+                                padding: Tokens.space-md;
+                                spacing: Tokens.space-sm;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+                                        Text {
+                                            text: "Auto-Start Background Agent";
+                                            font-size: Tokens.font-subhead;
+                                            font-weight: 600;
+                                            color: Tokens.text-primary;
+                                        }
+                                        Text {
+                                            text: root.autostart-detail;
+                                            font-size: Tokens.font-caption;
+                                            color: Tokens.text-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    StatusPill {
+                                        label: root.autostart-active ? "Service Running"
+                                             : root.autostart-enabled ? "Enabled"
+                                             : "Window Only";
+                                        tone: root.autostart-active ? "pass"
+                                            : root.autostart-enabled ? "info"
+                                            : "neutral";
+                                        y: 2px;
+                                    }
+                                }
+
+                                ActionButton {
+                                    label: root.toggling-autostart ? "Updating..."
+                                         : root.autostart-enabled ? "Disable Auto-Start"
+                                         : "Enable Auto-Start at Login";
+                                    busy: root.toggling-autostart;
+                                    variant: root.autostart-enabled ? "secondary" : "primary";
+                                    clicked => { root.toggle-autostart(); }
                                 }
                             }
                         }
@@ -984,6 +1049,25 @@ export component SentinelApp inherits Window {
                             VerticalLayout {
                                 padding: Tokens.space-md;
                                 spacing: Tokens.space-sm;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    Text { text: "Workstation OS Login (GDM & Local sudo)"; font-size: Tokens.font-subhead; font-weight: 600; color: Tokens.text-primary; }
+                                    StatusPill {
+                                        label: root.os-logon-required ? "Active (Required)"
+                                             : root.os-logon-enabled ? "Active (Fallback)"
+                                             : "Not Configured";
+                                        tone: root.os-logon-enabled ? "pass" : "neutral";
+                                    }
+                                }
+                                Text { text: root.os-logon-summary; font-size: Tokens.font-body; color: Tokens.text-secondary; wrap: word-wrap; }
+                            }
+                        }
+
+                        PanelCard {
+                            VerticalLayout {
+                                padding: Tokens.space-md;
+                                spacing: Tokens.space-sm;
 
                                 HorizontalLayout {
                                     alignment: space-between;
@@ -1047,7 +1131,9 @@ export component SentinelApp inherits Window {
                                 }
                                 Text { text: root.lock-on-removal-detail; font-size: Tokens.font-body; color: Tokens.text-secondary; wrap: word-wrap; }
                                 ActionButton {
-                                    label: root.lock-on-removal-enabled ? "Disable Auto-Lock" : "Enable Lock on Removal";
+                                    label: root.toggling-lock ? "Updating..."
+                                         : root.lock-on-removal-enabled ? "Disable Auto-Lock"
+                                         : "Enable Lock on Removal";
                                     busy: root.toggling-lock;
                                     variant: root.lock-on-removal-enabled ? "secondary" : "primary";
                                     clicked => { root.toggle-lock-on-removal(); }
@@ -1212,6 +1298,7 @@ export component SentinelApp inherits Window {
                     ActionButton {
                         label: "Cancel";
                         variant: "secondary";
+                        enabled: !root.changing-pin;
                         clicked => {
                             root.old-pin-input = "";
                             root.old-pin-dots = 0;
@@ -1223,9 +1310,10 @@ export component SentinelApp inherits Window {
                         }
                     }
                     ActionButton {
-                        label: "Update PIN";
+                        label: root.changing-pin ? "Updating..." : "Update PIN";
                         variant: "primary";
-                        enabled: root.old-pin-dots > 0 && root.new-pin-dots > 0 && root.confirm-pin-dots > 0;
+                        busy: root.changing-pin;
+                        enabled: !root.changing-pin && root.old-pin-dots > 0 && root.new-pin-dots > 0 && root.confirm-pin-dots > 0;
                         clicked => {
                             root.submit-change-pin(root.old-pin-input, root.new-pin-input, root.confirm-pin-input);
                             root.old-pin-input = "";

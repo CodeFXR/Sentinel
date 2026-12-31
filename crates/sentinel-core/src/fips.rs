@@ -11,7 +11,7 @@ use crate::error::{Result, SentinelError};
 use crate::platform::is_fips_enabled;
 use crate::security::validate_trusted_system_library;
 use libloading::Library;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;
 
@@ -25,7 +25,7 @@ const LIBCRYPTO_CANDIDATES: &[&str] = &[
     "/lib/x86_64-linux-gnu/libcrypto.so.3",
 ];
 
-type EvpSha256Fn = unsafe extern "C" fn() -> *const c_void;
+type EvpMdFn = unsafe extern "C" fn() -> *const c_void;
 type EvpDigestFn = unsafe extern "C" fn(
     data: *const c_void,
     count: usize,
@@ -40,7 +40,9 @@ type OsslProviderAvailFn = unsafe extern "C" fn(libctx: *mut c_void, name: *cons
 struct CachedOpenSslEvp {
     // Kept resident for process lifetime to avoid OpenSSL 3 `dlclose` teardown hazards.
     _lib: Library,
-    evp_sha256: EvpSha256Fn,
+    evp_sha256: EvpMdFn,
+    evp_sha384: EvpMdFn,
+    evp_sha512: EvpMdFn,
     evp_digest: EvpDigestFn,
     evp_default_fips: Option<EvpDefaultFipsFn>,
     ossl_provider_available: Option<OsslProviderAvailFn>,
@@ -72,10 +74,24 @@ fn load_cached_openssl() -> Result<&'static CachedOpenSslEvp> {
                 }
             };
 
-            let evp_sha256 = match unsafe { lib.get::<EvpSha256Fn>(b"EVP_sha256\0") } {
+            let evp_sha256 = match unsafe { lib.get::<EvpMdFn>(b"EVP_sha256\0") } {
                 Ok(sym) => *sym,
                 Err(e) => {
                     last_err = format!("{validated} missing EVP_sha256: {e}");
+                    continue;
+                }
+            };
+            let evp_sha384 = match unsafe { lib.get::<EvpMdFn>(b"EVP_sha384\0") } {
+                Ok(sym) => *sym,
+                Err(e) => {
+                    last_err = format!("{validated} missing EVP_sha384: {e}");
+                    continue;
+                }
+            };
+            let evp_sha512 = match unsafe { lib.get::<EvpMdFn>(b"EVP_sha512\0") } {
+                Ok(sym) => *sym,
+                Err(e) => {
+                    last_err = format!("{validated} missing EVP_sha512: {e}");
                     continue;
                 }
             };
@@ -100,6 +116,8 @@ fn load_cached_openssl() -> Result<&'static CachedOpenSslEvp> {
             return Ok(CachedOpenSslEvp {
                 _lib: lib,
                 evp_sha256,
+                evp_sha384,
+                evp_sha512,
                 evp_digest,
                 evp_default_fips,
                 ossl_provider_available,
@@ -121,6 +139,34 @@ pub fn sha256_bytes(data: &[u8]) -> Result<[u8; 32]> {
     sha256_bytes_with_mode(data, is_fips_enabled())
 }
 
+/// Compute a 48-byte SHA-384 digest honoring the host's FIPS mode (routes through OpenSSL 3
+/// `EVP_sha384` when kernel FIPS mode is active).
+pub fn sha384_bytes(data: &[u8]) -> Result<[u8; 48]> {
+    if is_fips_enabled() {
+        let mut out = [0u8; 48];
+        evp_digest_checked(data, |evp| evp.evp_sha384, &mut out, true)?;
+        Ok(out)
+    } else {
+        let mut hasher = Sha384::new();
+        hasher.update(data);
+        Ok(hasher.finalize().into())
+    }
+}
+
+/// Compute a 64-byte SHA-512 digest honoring the host's FIPS mode (routes through OpenSSL 3
+/// `EVP_sha512` when kernel FIPS mode is active).
+pub fn sha512_bytes(data: &[u8]) -> Result<[u8; 64]> {
+    if is_fips_enabled() {
+        let mut out = [0u8; 64];
+        evp_digest_checked(data, |evp| evp.evp_sha512, &mut out, true)?;
+        Ok(out)
+    } else {
+        let mut hasher = Sha512::new();
+        hasher.update(data);
+        Ok(hasher.finalize().into())
+    }
+}
+
 /// Compute a lowercase 64-character hexadecimal SHA-256 digest honoring host FIPS mode.
 pub fn sha256_hex(data: &[u8]) -> Result<String> {
     let digest = sha256_bytes(data)?;
@@ -130,7 +176,9 @@ pub fn sha256_hex(data: &[u8]) -> Result<String> {
 /// Compute SHA-256 with an explicit FIPS mode flag (for deterministic testing).
 pub fn sha256_bytes_with_mode(data: &[u8], fips_required: bool) -> Result<[u8; 32]> {
     if fips_required {
-        sha256_openssl_evp_checked(data, true)
+        let mut out = [0u8; 32];
+        evp_digest_checked(data, |evp| evp.evp_sha256, &mut out, true)?;
+        Ok(out)
     } else {
         let mut hasher = Sha256::new();
         hasher.update(data);
@@ -142,10 +190,17 @@ pub fn sha256_bytes_with_mode(data: &[u8], fips_required: bool) -> Result<[u8; 3
 /// Compute SHA-256 directly through the OS OpenSSL 3 `libcrypto.so.3` EVP API.
 /// When kernel FIPS mode is active, fails closed unless the OpenSSL 3 FIPS provider is active.
 pub fn sha256_openssl_evp(data: &[u8]) -> Result<[u8; 32]> {
-    sha256_openssl_evp_checked(data, is_fips_enabled())
+    let mut out = [0u8; 32];
+    evp_digest_checked(data, |evp| evp.evp_sha256, &mut out, is_fips_enabled())?;
+    Ok(out)
 }
 
-fn sha256_openssl_evp_checked(data: &[u8], require_fips_provider: bool) -> Result<[u8; 32]> {
+fn evp_digest_checked(
+    data: &[u8],
+    select_md: fn(&CachedOpenSslEvp) -> EvpMdFn,
+    out: &mut [u8],
+    require_fips_provider: bool,
+) -> Result<()> {
     let evp = load_cached_openssl()?;
 
     if require_fips_provider {
@@ -165,14 +220,13 @@ fn sha256_openssl_evp_checked(data: &[u8], require_fips_provider: bool) -> Resul
         }
     }
 
-    let md_type = unsafe { (evp.evp_sha256)() };
+    let md_type = unsafe { (select_md(evp))() };
     if md_type.is_null() {
         return Err(SentinelError::FipsUnavailable(
-            "EVP_sha256 returned null".to_string(),
+            "OpenSSL EVP digest descriptor returned null".to_string(),
         ));
     }
 
-    let mut out = [0u8; 32];
     let mut out_len: u32 = 0;
     let rc = unsafe {
         (evp.evp_digest)(
@@ -184,12 +238,13 @@ fn sha256_openssl_evp_checked(data: &[u8], require_fips_provider: bool) -> Resul
             std::ptr::null_mut(),
         )
     };
-    if rc != 1 || out_len != 32 {
+    if rc != 1 || out_len as usize != out.len() {
         return Err(SentinelError::FipsUnavailable(format!(
-            "OpenSSL EVP_Digest failed (rc={rc}, len={out_len})"
+            "OpenSSL EVP_Digest failed (rc={rc}, len={out_len}, expected={})",
+            out.len()
         )));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Encode raw bytes into lowercase hexadecimal ASCII.
@@ -209,6 +264,8 @@ mod tests {
 
     const NIST_ABC_SHA256: &str =
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const NIST_ABC_SHA384: &str = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7";
+    const NIST_ABC_SHA512: &str = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
 
     #[test]
     fn non_fips_sha256_matches_nist_vector() {
@@ -217,13 +274,22 @@ mod tests {
     }
 
     #[test]
-    fn openssl_evp_sha256_matches_nist_vector_when_root_owned_present() {
+    fn openssl_evp_digests_match_nist_vectors_when_root_owned_present() {
         let has_trusted_libcrypto = LIBCRYPTO_CANDIDATES
             .iter()
             .any(|p| validate_trusted_system_library(p).is_ok());
         if has_trusted_libcrypto {
-            let digest = sha256_openssl_evp_checked(b"abc", false).unwrap();
-            assert_eq!(encode_hex_lower(&digest), NIST_ABC_SHA256);
+            let mut d256 = [0u8; 32];
+            evp_digest_checked(b"abc", |evp| evp.evp_sha256, &mut d256, false).unwrap();
+            assert_eq!(encode_hex_lower(&d256), NIST_ABC_SHA256);
+
+            let mut d384 = [0u8; 48];
+            evp_digest_checked(b"abc", |evp| evp.evp_sha384, &mut d384, false).unwrap();
+            assert_eq!(encode_hex_lower(&d384), NIST_ABC_SHA384);
+
+            let mut d512 = [0u8; 64];
+            evp_digest_checked(b"abc", |evp| evp.evp_sha512, &mut d512, false).unwrap();
+            assert_eq!(encode_hex_lower(&d512), NIST_ABC_SHA512);
         }
     }
 }

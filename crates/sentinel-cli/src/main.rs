@@ -5,16 +5,20 @@
 
 use sentinel_core::VERSION;
 use sentinel_core::agent::{
-    AgentConfig, default_agent_socket_path, default_cli_pin_prompt, start_zero_trust_agent,
+    AgentActivityEvent, AgentConfig, agent_termination_requested, default_agent_socket_path,
+    default_cli_pin_prompt, default_control_socket_path, install_agent_termination_handler,
+    send_agent_lock_now, send_agent_set_lock_on_removal, start_agent_control_server,
+    start_zero_trust_agent,
 };
-use sentinel_core::audit::{AuditSink, AuditVerifyReport};
+use sentinel_core::audit::{AuditPhase, AuditSink, AuditVerifyReport};
 use sentinel_core::card::{
-    change_card_pin, export_card_certificates, inspect_card, list_readers, query_pin_status,
-    read_pin_from_tty,
+    CardWatchEvent, change_card_pin, export_card_certificates, inspect_card, list_readers,
+    query_pin_status, read_pin_from_tty, start_card_watcher,
 };
 use sentinel_core::desktop::{
-    configure_browsers_nss, configure_lock_on_removal, configure_omnissa_horizon,
-    inspect_desktop_status,
+    DesktopActionResult, configure_browsers_nss, configure_lock_on_removal,
+    configure_omnissa_horizon, inspect_desktop_status, inspect_lock_on_removal,
+    install_user_agent_service, lock_current_session, remove_user_agent_service,
 };
 use sentinel_core::doctor::{CheckStatus, run_doctor};
 use sentinel_core::host::{
@@ -22,7 +26,7 @@ use sentinel_core::host::{
     PamEnforcement, configure_host_logon, configure_polkit_pcsc, disable_cockpit_cac,
     enable_cockpit_cac, rollback_host_logon, rollback_polkit_pcsc, set_host_ocsp_policy,
 };
-use sentinel_core::platform::{PathLayout, PlatformInfo, detect_platform};
+use sentinel_core::platform::{PathLayout, PlatformInfo, current_euid, detect_platform};
 use sentinel_core::security::constant_time_eq;
 use sentinel_core::ssh::{
     RemoteSudoBackend, SshKeyMode, disable_remote_sudo, enable_remote_sudo_with_options,
@@ -34,6 +38,8 @@ use sentinel_core::trust::{
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -502,7 +508,9 @@ fn extract_subcommand(args: &[String]) -> std::result::Result<(String, Vec<Strin
                     | "--group"
                     | "--socket"
                     | "--pin-timeout"
+                    | "--max-pin-timeout"
                     | "--sudo-timeout"
+                    | "--sentinel-bin"
             ) {
                 let Some(next) = args.get(i + 1) else {
                     return Err(format!("flag '{a}' requires a value"));
@@ -994,6 +1002,10 @@ fn cmd_card(args: &[String], json_output: bool) -> ExitCode {
             drop(confirm_pin);
             match change_card_pin(&old_pin, &new_pin, reader, confirm_two, &audit) {
                 Ok(res) => {
+                    if res.ok {
+                        // Scrub any cached old PIN in a running background Zero Trust agent.
+                        let _ = send_agent_lock_now(&default_control_socket_path());
+                    }
                     if json_output {
                         let _ = print_json(&res);
                     } else {
@@ -1554,12 +1566,13 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
     }
     let parsed = match parse_args(
         args,
-        &["--json"],
+        &["--json", "--watch-card"],
         &[
             "--pki-dir",
             "--audit-path",
             "--socket",
             "--pin-timeout",
+            "--max-pin-timeout",
             "--pkcs11-lib",
         ],
         0,
@@ -1580,10 +1593,45 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
         },
         None => 0,
     };
+    let max_pin_timeout_secs = match parsed.val("--max-pin-timeout") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(v) if v <= 3600 => v,
+            _ => {
+                return print_usage_error(
+                    json_output,
+                    "agent: --max-pin-timeout must be an integer between 0 and 3600 seconds",
+                );
+            }
+        },
+        None => pin_timeout_secs.max(300),
+    };
+    if pin_timeout_secs > max_pin_timeout_secs {
+        return print_usage_error(
+            json_output,
+            &format!(
+                "agent: --pin-timeout ({pin_timeout_secs}) cannot exceed --max-pin-timeout ({max_pin_timeout_secs})"
+            ),
+        );
+    }
+
+    let watch_card = parsed.has("--watch-card");
     let socket_path = parsed
         .val("--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_agent_socket_path);
+    let control_path = if parsed.val("--socket").is_some() {
+        socket_path
+            .parent()
+            .map(|p| p.join("control.sock"))
+            .unwrap_or_else(default_control_socket_path)
+    } else {
+        default_control_socket_path()
+    };
+
+    // Install SIGINT/SIGTERM/SIGHUP handler BEFORE binding sockets so early termination
+    // cleans up socket files and mlocked PIN state reliably.
+    install_agent_termination_handler();
+
     let paths = resolve_paths(&parsed);
     let audit = AuditSink::new(paths.audit_log);
     let cfg = AgentConfig {
@@ -1592,39 +1640,130 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
         pin_timeout_secs,
     };
 
-    let on_event = Some(
-        std::sync::Arc::new(|ev: sentinel_core::agent::AgentActivityEvent| {
-            eprintln!(
-                "[{}] {} {} ({}) -> {}: {}",
-                ev.timestamp_utc, ev.action, ev.key_label, ev.algorithm, ev.outcome, ev.detail
-            );
-        }) as sentinel_core::agent::ActivityEventFn,
-    );
+    let recent_events =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<AgentActivityEvent>::new()));
+    let ev_store = std::sync::Arc::clone(&recent_events);
+    let on_event = Some(std::sync::Arc::new(move |ev: AgentActivityEvent| {
+        eprintln!(
+            "[{}] {} {} ({}) -> {}: {}",
+            ev.timestamp_utc, ev.action, ev.key_label, ev.algorithm, ev.outcome, ev.detail
+        );
+        if let Ok(mut list) = ev_store.lock() {
+            list.insert(0, ev);
+            list.truncate(20);
+        }
+    }) as sentinel_core::agent::ActivityEventFn);
 
-    let handle = match start_zero_trust_agent(cfg, default_cli_pin_prompt(), on_event, audit) {
-        Ok(h) => h,
-        Err(e) => return print_error(json_output, &e),
+    let handle =
+        match start_zero_trust_agent(cfg, default_cli_pin_prompt(), on_event, audit.clone()) {
+            Ok(h) => h,
+            Err(e) => return print_error(json_output, &e),
+        };
+
+    let lock_on_removal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        inspect_lock_on_removal().enabled,
+    ));
+
+    // When managed by `systemd --user`, disallow unauthenticated IPC Stop so service lifecycle
+    // goes exclusively through `systemctl --user stop sentinel-agent.service`.
+    let managed_by_systemd = std::env::var_os("INVOCATION_ID").is_some();
+    let ctl_server = match start_agent_control_server(
+        control_path.clone(),
+        handle.clone(),
+        std::sync::Arc::clone(&recent_events),
+        std::sync::Arc::clone(&lock_on_removal),
+        max_pin_timeout_secs,
+        !managed_by_systemd,
+        audit.clone(),
+    ) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("WARNING: could not start agent control socket: {e}");
+            None
+        }
+    };
+
+    let card_watcher = if watch_card {
+        let h_watch = handle.clone();
+        let lock_watch = std::sync::Arc::clone(&lock_on_removal);
+        let audit_watch = audit.clone();
+        match start_card_watcher(move |ev| {
+            if let CardWatchEvent::Removed { reader } = ev {
+                // Immediately scrub in-memory PIN cache on the hotplug event itself.
+                h_watch.lock_now();
+                // Dispatch audit + desktop session-lock check on a short worker thread
+                // so the PC/SC watcher loop is never blocked on disk I/O or D-Bus/gsettings.
+                let lock_flag = std::sync::Arc::clone(&lock_watch);
+                let audit_bg = audit_watch.clone();
+                let _ = std::thread::Builder::new()
+                    .name("sentinel-card-removed".to_string())
+                    .spawn(move || {
+                        audit_bg.record_outcome_safe(
+                            "agent.card_removed",
+                            AuditPhase::Completed,
+                            &reader,
+                            "smart card removed; agent PIN cache scrubbed",
+                        );
+                        let should_lock = lock_flag.load(std::sync::atomic::Ordering::SeqCst)
+                            || inspect_lock_on_removal().enabled;
+                        if should_lock {
+                            match lock_current_session() {
+                                Ok(()) => audit_bg.record_outcome_safe(
+                                    "desktop.session_lock",
+                                    AuditPhase::Completed,
+                                    &reader,
+                                    "workstation session locked on CAC removal",
+                                ),
+                                Err(e) => audit_bg.record_outcome_safe(
+                                    "desktop.session_lock",
+                                    AuditPhase::Failed,
+                                    &reader,
+                                    &format!("session lock on CAC removal failed: {e}"),
+                                ),
+                            }
+                        }
+                    });
+            }
+        }) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("WARNING: PC/SC card hotplug watcher unavailable: {e}");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     if json_output {
         let _ = print_json(&serde_json::json!({
             "ok": true,
             "socket": handle.socket_path.to_string_lossy(),
-            "pin_timeout_secs": pin_timeout_secs
+            "control_socket": control_path.to_string_lossy(),
+            "pin_timeout_secs": pin_timeout_secs,
+            "max_pin_timeout_secs": max_pin_timeout_secs,
+            "watch_card": watch_card
         }));
     } else {
         println!(
             "Sentinel Zero Trust PKCS#11 SSH Agent listening on {}",
             handle.socket_path.display()
         );
+        println!("  Control:    {}", control_path.display());
         println!(
-            "  PIN Policy: {}",
+            "  PIN Policy: {} (ceiling {}s)",
             if pin_timeout_secs == 0 {
                 "STRICT ZERO TRUST (prompt CAC PIN on every SSH login and every sudo)".to_string()
             } else {
-                format!("cache CAC PIN in mlocked PinBuffer for {pin_timeout_secs}s")
-            }
+                format!("cache CAC PIN per host in mlocked PinBuffer for {pin_timeout_secs}s")
+            },
+            max_pin_timeout_secs
         );
+        if watch_card {
+            println!(
+                "  Hotplug:    watching PC/SC card/reader removal (scrubs PINs + honors lock-on-removal)"
+            );
+        }
         println!(
             "  Use with:   export SSH_AUTH_SOCK={}",
             handle.socket_path.display()
@@ -1634,10 +1773,36 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
         );
         println!("Press Ctrl+C to stop and scrub agent state.");
     }
+    let _ = std::io::stdout().flush();
 
-    // Wait cleanly until terminated by Ctrl+C / SIGTERM.
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+    while !agent_termination_requested() && !handle.is_stopped() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    if let Some(w) = card_watcher {
+        w.stop();
+    }
+    if let Some(s) = ctl_server {
+        s.stop();
+    }
+    handle.stop();
+    ExitCode::SUCCESS
+}
+
+fn print_desktop_result(res: &DesktopActionResult, json_output: bool) -> ExitCode {
+    if json_output {
+        let rc = print_json(res);
+        if res.ok { rc } else { ExitCode::FAILURE }
+    } else {
+        println!("{}", res.message);
+        for w in &res.warnings {
+            eprintln!("  WARNING: {w}");
+        }
+        if res.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1650,7 +1815,7 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
         Ok(v) => v,
         Err(e) => {
             let msg = if e == "missing subcommand" {
-                "desktop: expected 'status', 'browsers', 'omnissa', or 'lock-on-removal'"
+                "desktop: expected 'status', 'browsers', 'omnissa', 'lock-on-removal', 'autostart-enable', or 'autostart-disable'"
                     .to_string()
             } else {
                 format!("desktop: {e}")
@@ -1661,7 +1826,7 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
 
     let parsed = match sub.as_str() {
         "status" => parse_args(&rest, &["--json"], &["--pki-dir", "--audit-path"], 0),
-        "browsers" | "omnissa" => parse_args(
+        "browsers" | "omnissa" | "autostart-disable" => parse_args(
             &rest,
             &["--json", "--dry-run", "--plan"],
             &["--pki-dir", "--audit-path"],
@@ -1671,6 +1836,17 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
             &rest,
             &["--json", "--dry-run", "--plan", "--disable"],
             &["--pki-dir", "--audit-path"],
+            0,
+        ),
+        "autostart-enable" => parse_args(
+            &rest,
+            &["--json", "--dry-run", "--plan"],
+            &[
+                "--pki-dir",
+                "--audit-path",
+                "--pin-timeout",
+                "--sentinel-bin",
+            ],
             0,
         ),
         other => {
@@ -1685,9 +1861,36 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
     let dry_run = parsed.has("--dry-run") || parsed.has("--plan");
     let paths = resolve_paths(&parsed);
     let audit = AuditSink::new(paths.audit_log);
-    let home_dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home_dir = match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        Some(h) => PathBuf::from(h),
+        None => {
+            return print_error(
+                json_output,
+                &"HOME environment variable is unset; refusing to operate on current working directory",
+            );
+        }
+    };
+
+    // Guard user-session mutations against accidental `sudo` invocation that would create
+    // root-owned files inside a non-root user's `$HOME` or talk to root's D-Bus.
+    if matches!(
+        sub.as_str(),
+        "browsers" | "lock-on-removal" | "autostart-enable" | "autostart-disable"
+    ) && current_euid() == 0
+    {
+        if let Ok(meta) = std::fs::metadata(&home_dir) {
+            if meta.uid() != 0 {
+                return print_error(
+                    json_output,
+                    &format!(
+                        "desktop {sub} must run as your regular desktop user (not via sudo while HOME={} belongs to UID {})",
+                        home_dir.display(),
+                        meta.uid()
+                    ),
+                );
+            }
+        }
+    }
 
     match sub.as_str() {
         "status" => {
@@ -1721,51 +1924,62 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
                     rep.lock_on_removal.current_value,
                     rep.lock_on_removal.desktop_env
                 );
+                println!("OS Login / GDM: {}", rep.os_logon.summary);
+                println!("User Service:   {}", rep.background_service.detail);
                 ExitCode::SUCCESS
             }
         }
         "browsers" => {
             let roots_dir = paths.pki_dir.join("dod").join("roots");
             match configure_browsers_nss(&home_dir, &roots_dir, &audit, dry_run) {
-                Ok(res) => {
-                    if json_output {
-                        print_json(&res)
-                    } else {
-                        println!("{}", res.message);
-                        for w in &res.warnings {
-                            eprintln!("  WARNING: {w}");
-                        }
-                        ExitCode::SUCCESS
-                    }
-                }
+                Ok(res) => print_desktop_result(&res, json_output),
                 Err(e) => print_error(json_output, &e),
             }
         }
         "omnissa" => match configure_omnissa_horizon(&audit, dry_run) {
-            Ok(res) => {
-                if json_output {
-                    print_json(&res)
-                } else {
-                    println!("{}", res.message);
-                    ExitCode::SUCCESS
-                }
-            }
+            Ok(res) => print_desktop_result(&res, json_output),
             Err(e) => print_error(json_output, &e),
         },
         "lock-on-removal" => {
             let enable = !parsed.has("--disable");
             match configure_lock_on_removal(enable, &audit, dry_run) {
                 Ok(res) => {
-                    if json_output {
-                        print_json(&res)
-                    } else {
-                        println!("{}", res.message);
-                        ExitCode::SUCCESS
+                    if !dry_run && res.ok {
+                        let _ =
+                            send_agent_set_lock_on_removal(&default_control_socket_path(), enable);
                     }
+                    print_desktop_result(&res, json_output)
                 }
                 Err(e) => print_error(json_output, &e),
             }
         }
+        "autostart-enable" => {
+            let pin_timeout_secs = match parsed.val("--pin-timeout") {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(v) if v <= 3600 => v,
+                    _ => {
+                        return print_usage_error(
+                            json_output,
+                            "desktop autostart-enable: --pin-timeout must be between 0 and 3600",
+                        );
+                    }
+                },
+                None => 0,
+            };
+            let bin = parsed
+                .val("--sentinel-bin")
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_exe().ok())
+                .unwrap_or_else(|| PathBuf::from("/usr/bin/sentinel"));
+            match install_user_agent_service(&bin, pin_timeout_secs, &home_dir, &audit, dry_run) {
+                Ok(res) => print_desktop_result(&res, json_output),
+                Err(e) => print_error(json_output, &e),
+            }
+        }
+        "autostart-disable" => match remove_user_agent_service(&home_dir, &audit, dry_run) {
+            Ok(res) => print_desktop_result(&res, json_output),
+            Err(e) => print_error(json_output, &e),
+        },
         _ => ExitCode::from(2),
     }
 }
@@ -1803,9 +2017,9 @@ fn print_help() {
            host disable-cockpit-cac   Remove Sentinel Cockpit CAC settings cleanly (--restore-passwords)\n\
            host polkit-pcsc           Install scoped Polkit PC/SC access rule (--group <group>)\n\
            host polkit-pcsc-rollback  Remove Sentinel Polkit PC/SC access rule\n\
-           agent                      Run Zero Trust PKCS#11 SSH agent (--pin-timeout 0|<secs>, --socket)\n\
-           desktop status|browsers|omnissa|lock-on-removal\n\
-                                      Workstation browser NSS, Omnissa Horizon, and lock-on-removal setup\n\
+           agent                      Run Zero Trust PKCS#11 SSH agent (--pin-timeout, --max-pin-timeout, --socket, --watch-card)\n\
+           desktop status|browsers|omnissa|lock-on-removal|autostart-enable|autostart-disable\n\
+                                      Workstation browser NSS, Omnissa Horizon, lock-on-removal, and user daemon\n\
          \n\
          GLOBAL OPTIONS:\n\
            --json                     Emit machine-readable JSON output\n\

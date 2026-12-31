@@ -16,29 +16,28 @@
 //! - Your CAC PIN never leaves your workstation; remote servers (`sshd`, `pam_rssh`,
 //!   `pam_ssh_agent_auth`) receive only cryptographic signatures.
 
-use crate::audit::{AuditPhase, AuditSink};
+use crate::audit::{AuditPhase, AuditSink, format_unix_rfc3339};
 use crate::card::read_pin_from_tty;
 use crate::error::{Result, SentinelError};
-use crate::fips::{sha256_bytes, sha256_hex};
-use crate::platform::current_euid;
+use crate::fips::{sha256_bytes, sha256_hex, sha384_bytes, sha512_bytes};
+use crate::platform::{current_euid, is_fips_enabled};
 use crate::security::{
     PinBuffer, resolve_system_binary, sanitize_terminal, validate_trusted_system_library,
 };
 use crate::ssh::discover_pkcs11_library;
 use libloading::{Library, Symbol};
-use serde::Serialize;
-use sha2::{Digest, Sha384, Sha512};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x509_parser::prelude::*;
 use zeroize::Zeroize;
@@ -73,13 +72,29 @@ type CkAttributeType = CkUlong;
 type CkMechanismType = CkUlong;
 
 const CKR_OK: CkRv = 0x0000_0000;
+const CKR_CANT_LOCK: CkRv = 0x0000_000A;
+const CKR_BUFFER_TOO_SMALL: CkRv = 0x0000_0150;
 const CKR_CRYPTOKI_ALREADY_INITIALIZED: CkRv = 0x0000_0191;
 const CKR_USER_ALREADY_LOGGED_IN: CkRv = 0x0000_0100;
 const CKR_PIN_INCORRECT: CkRv = 0x0000_00A0;
 const CKR_PIN_LOCKED: CkRv = 0x0000_00A4;
 const CKR_MECHANISM_INVALID: CkRv = 0x0000_0070;
 
+const CKF_OS_LOCKING_OK: CkFlags = 0x0000_0002;
 const CKF_SERIAL_SESSION: CkFlags = 0x0000_0004;
+const MAX_CACHED_PIN_SCOPES: usize = 8;
+const MAX_AGENT_CONNS: usize = 32;
+const MAX_CONTROL_CONNS: usize = 8;
+
+#[repr(C)]
+struct CkCInitializeArgs {
+    create_mutex: *const c_void,
+    destroy_mutex: *const c_void,
+    lock_mutex: *const c_void,
+    unlock_mutex: *const c_void,
+    flags: CkFlags,
+    p_reserved: *mut c_void,
+}
 const CKF_USER_PIN_COUNT_LOW: CkFlags = 0x0002_0000;
 const CKF_USER_PIN_FINAL_TRY: CkFlags = 0x0004_0000;
 const CKF_USER_PIN_LOCKED: CkFlags = 0x0008_0000;
@@ -228,13 +243,14 @@ pub struct AgentSignPrompt {
     pub token_label: String,
     pub algorithm: String,
     pub target_host: Option<String>,
+    pub is_forwarded: bool,
     pub final_try_warning: bool,
     pub retries_low_warning: bool,
     pub peer_pid: i32,
 }
 
 /// Structured live event recorded by the Zero Trust agent for GUI display and diagnostics.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentActivityEvent {
     pub timestamp_utc: String,
     pub action: String,
@@ -272,6 +288,17 @@ pub fn default_agent_socket_path() -> PathBuf {
         .join("agent.sock")
 }
 
+/// Default per-user Zero Trust agent control socket path (`$XDG_RUNTIME_DIR/sentinel/control.sock`).
+pub fn default_control_socket_path() -> PathBuf {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(runtime).join("sentinel").join("control.sock");
+    }
+    let uid = current_euid();
+    std::env::temp_dir()
+        .join(format!("sentinel-{uid}"))
+        .join("control.sock")
+}
+
 /// Discovered hardware-backed OpenSSH identity from a PKCS#11 token.
 #[derive(Debug, Clone)]
 pub struct AgentIdentity {
@@ -297,9 +324,8 @@ struct ScopedPinCache {
 }
 
 impl ScopedPinCache {
-    fn get_valid(&mut self, scope_key: &str, hostkey_fp: Option<&str>) -> Option<PinBuffer> {
+    fn prune_expired(&mut self) {
         let now = Instant::now();
-        // Scrub and prune any expired entries opportunistically.
         let expired_keys: Vec<String> = self
             .entries
             .iter()
@@ -311,23 +337,37 @@ impl ScopedPinCache {
                 v.pin.scrub();
             }
         }
+    }
+
+    fn get_valid(&mut self, scope_key: &str, hostkey_fp: Option<&str>) -> Option<PinBuffer> {
+        self.prune_expired();
 
         let entry = self.entries.get_mut(scope_key)?;
-        // If OpenSSH bound a hostkey and it conflicts with the cached hostkey for this alias,
-        // fail closed by invalidating and forcing a fresh PIN prompt.
-        if let Some(fp) = hostkey_fp {
-            if let Some(ref cached_fp) = entry.hostkey_fp {
+        // Fail closed on hostkey binding:
+        // - If the cached entry was bound to a hostkey, an unbound request (`None`) or a
+        //   different hostkey MUST NOT reuse it.
+        // - If a cached entry was unbound (`None`) and a later request supplies a hostkey,
+        //   allow binding ONLY on the same host scope (initial SSH login -> remote sudo on
+        //   the same target server) and pin that hostkey for all subsequent checks.
+        match (entry.hostkey_fp.as_deref(), hostkey_fp) {
+            (Some(cached_fp), Some(fp)) => {
                 if cached_fp != fp {
                     if let Some(mut stale) = self.entries.remove(scope_key) {
                         stale.pin.scrub();
                     }
                     return None;
                 }
-            } else {
+            }
+            (Some(_), None) => {
+                // Unbound caller cannot downgrade/reuse a hostkey-bound cache entry.
+                return None;
+            }
+            (None, Some(fp)) => {
                 entry.hostkey_fp = Some(fp.to_string());
             }
+            (None, None) => {}
         }
-        Some(PinBuffer::from_bytes(entry.pin.expose_bytes().to_vec()))
+        entry.pin.try_clone().ok()
     }
 
     fn insert(
@@ -337,8 +377,24 @@ impl ScopedPinCache {
         hostkey_fp: Option<String>,
         expires_at: Instant,
     ) {
+        self.prune_expired();
         if let Some(mut prev) = self.entries.remove(&scope_key) {
             prev.pin.scrub();
+        }
+        // Cap cache size to avoid exhausting RLIMIT_MEMLOCK (typically 64 KiB = 16 pages).
+        while self.entries.len() >= MAX_CACHED_PIN_SCOPES {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                if let Some(mut evicted) = self.entries.remove(&k) {
+                    evicted.pin.scrub();
+                }
+            } else {
+                break;
+            }
         }
         self.entries.insert(
             scope_key,
@@ -364,18 +420,36 @@ impl Drop for ScopedPinCache {
 }
 
 struct Pkcs11Module {
+    // Kept resident in process singleton registry so restarting the agent never triggers
+    // concurrent C_Initialize / premature C_Finalize UB against an active session.
     _lib: Library,
     funcs: *const CkFunctionList,
 }
 
-// SAFETY: Access to `Pkcs11Module` is serialized under a `Mutex` inside `ZeroTrustAgent`.
+// SAFETY: Access to `Pkcs11Module` is serialized under a process-wide `Arc<Mutex<Pkcs11Module>>`.
 unsafe impl Send for Pkcs11Module {}
 
+static SHARED_PKCS11_MODULES: OnceLock<Mutex<HashMap<String, Arc<Mutex<Pkcs11Module>>>>> =
+    OnceLock::new();
+
+fn load_shared_pkcs11_module(path: &str) -> Result<Arc<Mutex<Pkcs11Module>>> {
+    let validated = validate_trusted_system_library(path)?;
+    let registry = SHARED_PKCS11_MODULES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry
+        .lock()
+        .map_err(|_| SentinelError::Security("PKCS#11 registry lock poisoned".into()))?;
+    if let Some(existing) = map.get(&validated) {
+        return Ok(Arc::clone(existing));
+    }
+    let loaded = Arc::new(Mutex::new(Pkcs11Module::load_validated(&validated)?));
+    map.insert(validated, Arc::clone(&loaded));
+    Ok(loaded)
+}
+
 impl Pkcs11Module {
-    fn load(path: &str) -> Result<Self> {
-        let validated = validate_trusted_system_library(path)?;
+    fn load_validated(validated: &str) -> Result<Self> {
         // SAFETY: `validated` is a canonicalized, root-owned, non-writable system shared library.
-        let lib = unsafe { Library::new(&validated) }.map_err(|e| {
+        let lib = unsafe { Library::new(validated) }.map_err(|e| {
             SentinelError::Io(std::io::Error::other(format!(
                 "failed to load PKCS#11 library {validated}: {e}"
             )))
@@ -399,8 +473,21 @@ impl Pkcs11Module {
         let init_fn = unsafe { (*fl_ptr).c_initialize }.ok_or_else(|| {
             SentinelError::Security("PKCS#11 function list missing C_Initialize".to_string())
         })?;
-        // SAFETY: Initializing PKCS#11 with NULL default args.
-        let init_rv = unsafe { init_fn(std::ptr::null_mut()) };
+        let mut init_args = CkCInitializeArgs {
+            create_mutex: std::ptr::null(),
+            destroy_mutex: std::ptr::null(),
+            lock_mutex: std::ptr::null(),
+            unlock_mutex: std::ptr::null(),
+            flags: CKF_OS_LOCKING_OK,
+            p_reserved: std::ptr::null_mut(),
+        };
+        // SAFETY: Initialize PKCS#11 requesting OS thread locking (`CKF_OS_LOCKING_OK`),
+        // falling back to NULL only on `CKR_CANT_LOCK`.
+        let mut init_rv =
+            unsafe { init_fn((&mut init_args as *mut CkCInitializeArgs).cast::<c_void>()) };
+        if init_rv == CKR_CANT_LOCK {
+            init_rv = unsafe { init_fn(std::ptr::null_mut()) };
+        }
         if init_rv != CKR_OK && init_rv != CKR_CRYPTOKI_ALREADY_INITIALIZED {
             return Err(SentinelError::Security(format!(
                 "C_Initialize failed (rv=0x{init_rv:08x})"
@@ -441,19 +528,35 @@ impl Pkcs11Module {
             .c_find_objects_final
             .ok_or_else(|| SentinelError::Security("missing C_FindObjectsFinal".into()))?;
 
-        let mut slot_count: CkUlong = 0;
-        // SAFETY: Query present token slots (`tokenPresent = 1`).
-        let rv = unsafe { get_slots(1, std::ptr::null_mut(), &mut slot_count) };
-        if rv != CKR_OK || slot_count == 0 {
-            return Ok(Vec::new());
+        let mut slots = Vec::new();
+        for _ in 0..3 {
+            let mut slot_count: CkUlong = 0;
+            // SAFETY: Query present token slots (`tokenPresent = 1`).
+            let rv = unsafe { get_slots(1, std::ptr::null_mut(), &mut slot_count) };
+            if rv != CKR_OK {
+                return Err(SentinelError::Security(format!(
+                    "PKCS#11 C_GetSlotList count query failed (rv=0x{rv:08x})"
+                )));
+            }
+            if slot_count == 0 {
+                return Ok(Vec::new());
+            }
+            let cap = (slot_count as usize).min(64);
+            let mut buf = vec![0 as CkSlotId; cap];
+            let mut actual_count = buf.len() as CkUlong;
+            let rv2 = unsafe { get_slots(1, buf.as_mut_ptr(), &mut actual_count) };
+            if rv2 == CKR_BUFFER_TOO_SMALL {
+                continue;
+            }
+            if rv2 != CKR_OK {
+                return Err(SentinelError::Security(format!(
+                    "PKCS#11 C_GetSlotList failed (rv=0x{rv2:08x})"
+                )));
+            }
+            buf.truncate((actual_count as usize).min(buf.len()));
+            slots = buf;
+            break;
         }
-        let mut slots = vec![0 as CkSlotId; (slot_count as usize).min(32)];
-        let mut actual_count = slots.len() as CkUlong;
-        let rv = unsafe { get_slots(1, slots.as_mut_ptr(), &mut actual_count) };
-        if rv != CKR_OK {
-            return Ok(Vec::new());
-        }
-        slots.truncate(actual_count as usize);
 
         let mut identities = Vec::new();
         for slot in slots {
@@ -498,18 +601,24 @@ impl Pkcs11Module {
             ];
 
             if unsafe { find_init(session, tmpl.as_mut_ptr(), tmpl.len() as CkUlong) } == CKR_OK {
-                let mut handles = [0 as CkObjectHandle; 32];
-                let mut found: CkUlong = 0;
-                if unsafe {
-                    find_objs(
-                        session,
-                        handles.as_mut_ptr(),
-                        handles.len() as CkUlong,
-                        &mut found,
-                    )
-                } == CKR_OK
-                {
-                    for &obj in &handles[..(found as usize).min(handles.len())] {
+                let mut total_seen = 0usize;
+                loop {
+                    let mut handles = [0 as CkObjectHandle; 32];
+                    let mut found: CkUlong = 0;
+                    if unsafe {
+                        find_objs(
+                            session,
+                            handles.as_mut_ptr(),
+                            handles.len() as CkUlong,
+                            &mut found,
+                        )
+                    } != CKR_OK
+                        || found == 0
+                    {
+                        break;
+                    }
+                    let count = (found as usize).min(handles.len());
+                    for &obj in &handles[..count] {
                         let Some(der) = self.read_attr_bytes(session, obj, CKA_VALUE) else {
                             continue;
                         };
@@ -525,7 +634,6 @@ impl Pkcs11Module {
                         if let Some((key_type, key_blob, priority)) =
                             extract_ssh_signing_identity_from_x509(&der, &cka_id, &label)
                         {
-                            // Avoid duplicates across duplicate slots.
                             if !identities
                                 .iter()
                                 .any(|existing: &AgentIdentity| existing.key_blob == key_blob)
@@ -542,6 +650,10 @@ impl Pkcs11Module {
                                 });
                             }
                         }
+                    }
+                    total_seen += count;
+                    if total_seen >= 128 {
+                        break;
                     }
                 }
                 let _ = unsafe { find_final(session) };
@@ -577,7 +689,11 @@ impl Pkcs11Module {
         if unsafe { get_attr(session, obj, &mut attr, 1) } != CKR_OK {
             return None;
         }
-        buf.truncate(attr.ul_value_len as usize);
+        let actual_len = attr.ul_value_len as usize;
+        if actual_len == 0 || actual_len > buf.len() {
+            return None;
+        }
+        buf.truncate(actual_len);
         Some(buf)
     }
 
@@ -670,7 +786,12 @@ impl Pkcs11Module {
         };
 
         let pin_bytes = pin.expose_bytes();
-        let lrv = unsafe {
+        if pin_bytes.is_empty() || pin_bytes.len() > 64 {
+            return Err(SentinelError::InvalidInput(
+                "refusing empty or overlong PIN before PKCS#11 C_Login".into(),
+            ));
+        }
+        let mut lrv = unsafe {
             login(
                 session,
                 CKU_USER,
@@ -678,6 +799,19 @@ impl Pkcs11Module {
                 pin_bytes.len() as CkUlong,
             )
         };
+        // Never allow CKR_USER_ALREADY_LOGGED_IN to bypass hardware PIN verification or poison
+        // ScopedPinCache: explicitly C_Logout and re-verify the provided PIN against the card.
+        if lrv == CKR_USER_ALREADY_LOGGED_IN {
+            let _ = unsafe { logout(session) };
+            lrv = unsafe {
+                login(
+                    session,
+                    CKU_USER,
+                    pin_bytes.as_ptr(),
+                    pin_bytes.len() as CkUlong,
+                )
+            };
+        }
         if lrv == CKR_PIN_INCORRECT {
             return Err(SentinelError::Security("incorrect smart card PIN".into()));
         }
@@ -686,7 +820,7 @@ impl Pkcs11Module {
                 "smart card PIN is LOCKED (refusing further attempts)".into(),
             ));
         }
-        if lrv != CKR_OK && lrv != CKR_USER_ALREADY_LOGGED_IN {
+        if lrv != CKR_OK {
             return Err(SentinelError::Security(format!(
                 "PKCS#11 C_Login failed (rv=0x{lrv:08x})"
             )));
@@ -749,11 +883,10 @@ impl Pkcs11Module {
 
         if identity.key_type == "ssh-rsa" {
             let (algo_name, mech_type, digest_fallback) = if (flags & SSH_AGENT_RSA_SHA2_512) != 0 {
-                let mut hasher = Sha512::new();
-                hasher.update(data);
+                let digest = sha512_bytes(data)?;
                 let mut di = Vec::with_capacity(DIGEST_INFO_SHA512.len() + 64);
                 di.extend_from_slice(DIGEST_INFO_SHA512);
-                di.extend_from_slice(&hasher.finalize());
+                di.extend_from_slice(&digest);
                 ("rsa-sha2-512", CKM_SHA512_RSA_PKCS, Some(di))
             } else if (flags & SSH_AGENT_RSA_SHA2_256) != 0 {
                 let digest = sha256_bytes(data)?;
@@ -762,6 +895,11 @@ impl Pkcs11Module {
                 di.extend_from_slice(&digest);
                 ("rsa-sha2-256", CKM_SHA256_RSA_PKCS, Some(di))
             } else {
+                if is_fips_enabled() {
+                    return Err(SentinelError::Security(
+                        "refusing legacy SHA-1 ssh-rsa signature in FIPS 140-3 mode".into(),
+                    ));
+                }
                 ("ssh-rsa", CKM_SHA1_RSA_PKCS, None)
             };
 
@@ -810,12 +948,13 @@ impl Pkcs11Module {
                     &mut sig_len,
                 )
             };
-            if l2 != CKR_OK {
+            let actual_sig_len = sig_len as usize;
+            if l2 != CKR_OK || actual_sig_len == 0 || actual_sig_len > sig.len() {
                 return Err(SentinelError::Security(format!(
-                    "PKCS#11 C_Sign failed for {algo_name} (rv=0x{l2:08x})"
+                    "PKCS#11 C_Sign failed for {algo_name} (rv=0x{l2:08x}, len={actual_sig_len})"
                 )));
             }
-            sig.truncate(sig_len as usize);
+            sig.truncate(actual_sig_len);
             Ok((algo_name.to_string(), sig))
         } else if identity.key_type == "ecdsa-sha2-nistp256"
             || identity.key_type == "ecdsa-sha2-nistp384"
@@ -823,9 +962,12 @@ impl Pkcs11Module {
             let hash: Vec<u8> = if identity.key_type == "ecdsa-sha2-nistp256" {
                 sha256_bytes(data)?.to_vec()
             } else {
-                let mut h = Sha384::new();
-                h.update(data);
-                h.finalize().to_vec()
+                sha384_bytes(data)?.to_vec()
+            };
+            let expected_raw_len = if identity.key_type == "ecdsa-sha2-nistp256" {
+                64usize
+            } else {
+                96usize
             };
             let mut mech = CkMechanism {
                 mechanism: CKM_ECDSA,
@@ -863,12 +1005,13 @@ impl Pkcs11Module {
                     &mut sig_len,
                 )
             };
-            if l2 != CKR_OK {
+            let actual_raw_len = sig_len as usize;
+            if l2 != CKR_OK || actual_raw_len != expected_raw_len || actual_raw_len > raw.len() {
                 return Err(SentinelError::Security(format!(
-                    "PKCS#11 ECDSA C_Sign failed (rv=0x{l2:08x})"
+                    "PKCS#11 ECDSA C_Sign failed (rv=0x{l2:08x}, len={actual_raw_len})"
                 )));
             }
-            raw.truncate(sig_len as usize);
+            raw.truncate(actual_raw_len);
             let half = raw.len() / 2;
             let mut ssh_ecdsa_sig = Vec::with_capacity(raw.len() + 16);
             write_ssh_mpint(&mut ssh_ecdsa_sig, &raw[..half]);
@@ -879,17 +1022,6 @@ impl Pkcs11Module {
                 "unsupported SSH key type: {}",
                 identity.key_type
             )))
-        }
-    }
-}
-
-impl Drop for Pkcs11Module {
-    fn drop(&mut self) {
-        if let Some(fin) = self.funcs().c_finalize {
-            // SAFETY: Finalize PKCS#11 before unloading shared library.
-            unsafe {
-                let _ = fin(std::ptr::null_mut());
-            }
         }
     }
 }
@@ -954,11 +1086,15 @@ pub fn extract_ssh_signing_identity_from_x509(
 }
 
 /// Live controllable handle for a running Zero Trust PKCS#11 SSH agent.
+#[derive(Clone)]
 pub struct ZeroTrustAgentHandle {
     pub socket_path: PathBuf,
     stop: Arc<AtomicBool>,
     pin_timeout_secs: Arc<AtomicU64>,
+    lock_epoch: Arc<AtomicU64>,
     cached_pins: Arc<Mutex<ScopedPinCache>>,
+    join_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    socket_identity: Option<(u64, u64)>,
 }
 
 impl ZeroTrustAgentHandle {
@@ -975,21 +1111,65 @@ impl ZeroTrustAgentHandle {
         self.pin_timeout_secs.load(Ordering::SeqCst)
     }
 
-    /// Immediately zeroize and discard all cached per-host `PinBuffer` entries.
+    /// Return `true` if `stop()` has been called.
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Immediately zeroize and discard all cached per-host `PinBuffer` entries, advancing
+    /// `lock_epoch` so any in-flight PIN prompt cannot populate the cache after locking.
     pub fn lock_now(&self) {
+        self.lock_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.cached_pins.lock() {
             guard.clear_all();
         }
     }
 
-    /// Signal the listener thread to stop, scrub any cached PIN, and remove the Unix socket.
+    /// Signal the listener thread to stop, join it cleanly (avoiding socket-unlink races with
+    /// newly started daemons), scrub any cached PIN, and remove our own Unix socket if unchanged.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.lock_now();
         // Wake the accept loop cleanly if blocked.
         let _ = UnixStream::connect(&self.socket_path);
-        let _ = remove_socket_if_owned(&self.socket_path);
+        if let Ok(mut jg) = self.join_handle.lock() {
+            if let Some(jh) = jg.take() {
+                if jh.thread().id() != std::thread::current().id() {
+                    let _ = jh.join();
+                }
+            }
+        }
+        let _ = remove_socket_if_owned_matching(&self.socket_path, self.socket_identity);
     }
+}
+
+struct ExclusiveFileLock {
+    _file: fs::File,
+}
+
+fn acquire_socket_lock(socket_path: &Path) -> Result<ExclusiveFileLock> {
+    let lock_path = socket_path.with_extension("lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    // SAFETY: Valid open file descriptor for advisory `flock(LOCK_EX | LOCK_NB)`.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err(SentinelError::Io(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!(
+                "another Sentinel agent already owns {}",
+                socket_path.display()
+            ),
+        )));
+    }
+    Ok(ExclusiveFileLock { _file: file })
 }
 
 /// Start the Zero Trust PKCS#11 SSH agent on a background thread and return its control handle.
@@ -1000,38 +1180,70 @@ pub fn start_zero_trust_agent(
     audit: AuditSink,
 ) -> Result<ZeroTrustAgentHandle> {
     let pkcs11_path = discover_pkcs11_library(config.pkcs11_lib.as_deref())?;
-    let module = Arc::new(Mutex::new(Pkcs11Module::load(&pkcs11_path)?));
+    let module = load_shared_pkcs11_module(&pkcs11_path)?;
 
     prepare_private_socket_dir(&config.socket_path)?;
-    remove_socket_if_owned(&config.socket_path)?;
+    let socket_lock = acquire_socket_lock(&config.socket_path)?;
+    remove_socket_if_owned_matching(&config.socket_path, None)?;
 
     let listener = UnixListener::bind(&config.socket_path)?;
     fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600))?;
+    let sock_identity = fs::symlink_metadata(&config.socket_path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
     listener.set_nonblocking(true)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let pin_timeout_secs = Arc::new(AtomicU64::new(config.pin_timeout_secs));
+    let lock_epoch = Arc::new(AtomicU64::new(1));
     let cached_pins = Arc::new(Mutex::new(ScopedPinCache::default()));
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
-    let handle = ZeroTrustAgentHandle {
-        socket_path: config.socket_path.clone(),
-        stop: Arc::clone(&stop),
-        pin_timeout_secs: Arc::clone(&pin_timeout_secs),
-        cached_pins: Arc::clone(&cached_pins),
-    };
-
+    let stop_t = Arc::clone(&stop);
+    let timeout_t = Arc::clone(&pin_timeout_secs);
+    let epoch_t = Arc::clone(&lock_epoch);
+    let cache_t = Arc::clone(&cached_pins);
     let sock_for_thread = config.socket_path.clone();
-    std::thread::Builder::new()
+
+    let jh = std::thread::Builder::new()
         .name("sentinel-zt-agent".to_string())
         .spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
+            let _hold_lock = socket_lock;
+            let mut last_prune = Instant::now();
+            while !stop_t.load(Ordering::SeqCst) {
+                if last_prune.elapsed() >= Duration::from_secs(5) {
+                    if let Ok(mut guard) = cache_t.lock() {
+                        guard.prune_expired();
+                    }
+                    last_prune = Instant::now();
+                }
+
+                // Wait on listener fd via `poll(2)` (zero idle busy-spin wakeups!).
+                let mut pfd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: Valid single pollfd pointer for 250ms wake interval.
+                let prc = unsafe { libc::poll(&mut pfd, 1, 250) };
+                if stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
+                if prc <= 0 {
+                    continue;
+                }
+
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if stop.load(Ordering::SeqCst) {
+                        if stop_t.load(Ordering::SeqCst) {
                             break;
                         }
+                        if active_conns.load(Ordering::SeqCst) >= MAX_AGENT_CONNS {
+                            drop(stream);
+                            continue;
+                        }
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                         let peer_pid = match verify_peer_uid(&stream) {
                             Ok(pid) => pid,
@@ -1045,52 +1257,85 @@ pub fn start_zero_trust_agent(
                                 continue;
                             }
                         };
+                        active_conns.fetch_add(1, Ordering::SeqCst);
+                        let conns_c = Arc::clone(&active_conns);
+                        let stop_c = Arc::clone(&stop_t);
                         let mod_c = Arc::clone(&module);
                         let prompt_c = Arc::clone(&pin_prompt);
                         let ev_c = on_event.clone();
-                        let timeout_c = Arc::clone(&pin_timeout_secs);
-                        let cache_c = Arc::clone(&cached_pins);
+                        let timeout_c = Arc::clone(&timeout_t);
+                        let epoch_c = Arc::clone(&epoch_t);
+                        let cache_c = Arc::clone(&cache_t);
                         let audit_c = audit.clone();
                         let sock_c = sock_for_thread.clone();
-                        std::thread::spawn(move || {
-                            handle_agent_connection(
-                                stream, peer_pid, &mod_c, &prompt_c, &ev_c, &timeout_c, &cache_c,
-                                &audit_c, &sock_c,
-                            );
-                        });
+                        let spawn_res = std::thread::Builder::new()
+                            .name("sentinel-agent-conn".to_string())
+                            .spawn(move || {
+                                struct ConnGuard(Arc<AtomicUsize>);
+                                impl Drop for ConnGuard {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::SeqCst);
+                                    }
+                                }
+                                let _cg = ConnGuard(conns_c);
+                                handle_agent_connection(
+                                    stream, peer_pid, &stop_c, &mod_c, &prompt_c, &ev_c,
+                                    &timeout_c, &epoch_c, &cache_c, &audit_c, &sock_c,
+                                );
+                            });
+                        if spawn_res.is_err() {
+                            active_conns.fetch_sub(1, Ordering::SeqCst);
+                        }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(_) => {
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
-            let _ = remove_socket_if_owned(&sock_for_thread);
+            let _ = remove_socket_if_owned_matching(&sock_for_thread, sock_identity);
         })?;
 
-    Ok(handle)
+    Ok(ZeroTrustAgentHandle {
+        socket_path: config.socket_path,
+        stop,
+        pin_timeout_secs,
+        lock_epoch,
+        cached_pins,
+        join_handle: Arc::new(Mutex::new(Some(jh))),
+        socket_identity: sock_identity,
+    })
 }
 
 /// Check whether a native OS system-modal pinentry helper (`pinentry-gnome3` or `pinentry-qt`)
 /// is installed so Wayland/GNOME/KDE can pop the PIN dialog directly over active terminals.
 pub fn find_system_pinentry_binary() -> Option<PathBuf> {
-    resolve_system_binary(&["/usr/bin/pinentry-gnome3", "/usr/bin/pinentry-qt"]).ok()
+    let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+        .map(|d| d.to_ascii_uppercase().contains("KDE"))
+        .unwrap_or(false);
+    if is_kde {
+        resolve_system_binary(&["/usr/bin/pinentry-qt", "/usr/bin/pinentry-gnome3"]).ok()
+    } else {
+        resolve_system_binary(&["/usr/bin/pinentry-gnome3", "/usr/bin/pinentry-qt"]).ok()
+    }
 }
 
 fn assuan_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        match b {
-            b'%' => out.push_str("%25"),
-            b'\r' => out.push_str("%0D"),
-            b'\n' => out.push_str("%0A"),
-            0x00..=0x1F | 0x7F => {}
-            _ => out.push(b as char),
+    for ch in input.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
     out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 fn assuan_unescape_to_bytes(input: &[u8]) -> Vec<u8> {
@@ -1119,12 +1364,49 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Read one newline-terminated Assuan line directly byte-by-byte without an unzeroized `BufReader`.
+fn read_assuan_line_raw<R: Read>(reader: &mut R, out: &mut Vec<u8>) -> Result<usize> {
+    out.clear();
+    let mut byte = [0u8; 1];
+    let mut count = 0usize;
+    while count < 2048 {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                count += 1;
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    out.push(byte[0]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SentinelError::Io(e)),
+        }
+    }
+    byte.zeroize();
+    Ok(count)
+}
+
+fn zeroize_vec_full(v: &mut Vec<u8>) {
+    // SAFETY: Wipe entire allocation including popped bytes and spare capacity.
+    let cap = v.capacity();
+    if cap > 0 {
+        unsafe {
+            v.set_len(cap);
+        }
+        v.zeroize();
+    }
+    v.clear();
+}
+
 /// Prompt for the user's DoD CAC PIN via the OS privileged system-modal prompter
 /// (`pinentry-gnome3` / `pinentry-qt`) over Assuan stdin/stdout.
 ///
-/// On GNOME Wayland, `pinentry-gnome3` talks directly to `org.gnome.keyring.SystemPrompter`
-/// (`gcr-prompter`), guaranteeing immediate foreground focus above terminals and browsers,
-/// native password dots, compact layout, and zero PIN exposure in argv or environment.
+/// Uses an RAII `ChildGuard` (no zombie leaks on early error), checks every setup `"OK"` reply,
+/// reads stdout byte-by-byte without an unzeroized `BufReader`, supports chunked `D ` lines,
+/// and copies PIN bytes directly into a page-isolated `mlock`ed `PinBuffer`.
 pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<PinBuffer>> {
     let Some(pinentry_bin) = find_system_pinentry_binary() else {
         return Err(SentinelError::Io(std::io::Error::new(
@@ -1156,23 +1438,33 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
         }
     }
 
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
     let mut child = cmd.spawn()?;
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| SentinelError::Io(std::io::Error::other("pinentry missing stdin")))?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| SentinelError::Io(std::io::Error::other("pinentry missing stdout")))?;
-    let mut reader = BufReader::new(stdout);
+    let mut child_guard = ChildGuard(Some(child));
 
-    let mut line = String::new();
+    let mut raw_line = Vec::with_capacity(256);
     // Consume initial greeting ("OK Pleased to meet you").
-    reader.read_line(&mut line)?;
-    if !line.starts_with("OK") {
-        let _ = child.kill();
-        let _ = child.wait();
+    let _ = read_assuan_line_raw(&mut stdout, &mut raw_line)?;
+    let greeting_ok = raw_line.starts_with(b"OK");
+    zeroize_vec_full(&mut raw_line);
+    if !greeting_ok {
         return Err(SentinelError::Security(
             "pinentry did not emit OK greeting".into(),
         ));
@@ -1185,16 +1477,20 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
     } else {
         ""
     };
-    let host_phrase = req
+    let clean_host = req
         .target_host
         .as_deref()
-        .map(|h| format!(" on {}", sanitize_terminal(h)))
-        .unwrap_or_default();
-    let desc = format!(
-        "Authorize SSH / sudo signature{host_phrase} with {} ({}).{warn_suffix}",
-        sanitize_terminal(&req.key_label),
-        sanitize_terminal(&req.algorithm)
-    );
+        .map(|h| truncate_chars(&sanitize_terminal(h), 128));
+    let host_phrase = match (&clean_host, req.is_forwarded) {
+        (Some(h), true) => format!(" (FORWARDED via {h})"),
+        (Some(h), false) => format!(" on {h}"),
+        (None, true) => " (FORWARDED remote session)".to_string(),
+        (None, false) => String::new(),
+    };
+    let clean_key = truncate_chars(&sanitize_terminal(&req.key_label), 128);
+    let clean_algo = truncate_chars(&sanitize_terminal(&req.algorithm), 48);
+    let desc =
+        format!("Authorize SSH / sudo{host_phrase} with {clean_key} ({clean_algo}).{warn_suffix}");
 
     let setup_cmds = [
         "SETTITLE Sentinel".to_string(),
@@ -1207,70 +1503,92 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
     for c in &setup_cmds {
         writeln!(stdin, "{c}")?;
         stdin.flush()?;
-        line.clear();
-        reader.read_line(&mut line)?;
+        let _ = read_assuan_line_raw(&mut stdout, &mut raw_line)?;
+        let ok = raw_line.starts_with(b"OK");
+        zeroize_vec_full(&mut raw_line);
+        if !ok {
+            return Err(SentinelError::Security(
+                "pinentry rejected prompt setup command".into(),
+            ));
+        }
     }
 
     writeln!(stdin, "GETPIN")?;
     stdin.flush()?;
 
-    let mut pin_result: Option<PinBuffer> = None;
-    let mut raw_line = Vec::new();
+    let mut locked_pin = PinBuffer::new_locked_capacity(128)?;
+    let mut got_data = false;
     loop {
-        raw_line.clear();
-        let n = reader.read_until(b'\n', &mut raw_line)?;
+        let n = read_assuan_line_raw(&mut stdout, &mut raw_line)?;
         if n == 0 {
+            zeroize_vec_full(&mut raw_line);
             break;
-        }
-        while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-            raw_line.pop();
         }
         if raw_line.starts_with(b"D ") {
             let mut unescaped = assuan_unescape_to_bytes(&raw_line[2..]);
-            raw_line.zeroize();
-            if !unescaped.is_empty() {
-                pin_result = Some(PinBuffer::from_bytes(unescaped.clone()));
+            zeroize_vec_full(&mut raw_line);
+            for &b in &unescaped {
+                if locked_pin.push_byte(b).is_err() {
+                    break;
+                }
             }
-            unescaped.zeroize();
+            got_data = !locked_pin.is_empty();
+            zeroize_vec_full(&mut unescaped);
         } else if raw_line.starts_with(b"OK") {
-            raw_line.zeroize();
+            zeroize_vec_full(&mut raw_line);
             break;
         } else if raw_line.starts_with(b"ERR") {
             let err_text = String::from_utf8_lossy(&raw_line).to_ascii_lowercase();
-            raw_line.zeroize();
+            zeroize_vec_full(&mut raw_line);
             let is_cancel = err_text.contains("83886179") || err_text.contains("cancel");
+            locked_pin.scrub();
             if !is_cancel {
-                let _ = writeln!(stdin, "BYE");
-                let _ = stdin.flush();
-                drop(stdin);
-                let _ = child.wait();
                 return Err(SentinelError::Io(std::io::Error::other(format!(
                     "system pinentry failed: {}",
                     err_text.trim()
                 ))));
             }
-            pin_result = None;
+            got_data = false;
             break;
         } else {
-            raw_line.zeroize();
+            zeroize_vec_full(&mut raw_line);
         }
     }
 
     let _ = writeln!(stdin, "BYE");
     let _ = stdin.flush();
     drop(stdin);
-    let _ = child.wait();
-    Ok(pin_result)
+    if let Some(mut c) = child_guard.0.take() {
+        let _ = c.wait();
+    }
+    if got_data && !locked_pin.is_empty() {
+        Ok(Some(locked_pin))
+    } else {
+        locked_pin.scrub();
+        Ok(None)
+    }
 }
 
-/// Default CLI PIN prompt: prefers OS system-modal `pinentry-gnome3`/`pinentry-qt` (takes
-/// immediate priority over terminals on Wayland), then `zenity`, then raw `/dev/tty`.
+/// Default CLI PIN prompt: serialized across concurrent connections so prompts never overlap or
+/// race on TTY state; prefers OS system-modal `pinentry-gnome3`/`pinentry-qt`, then hardened
+/// `zenity --no-markup`, then raw `/dev/tty`.
 pub fn default_cli_pin_prompt() -> PinPromptFn {
-    Arc::new(|req: &AgentSignPrompt| {
-        let has_gui =
-            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    let prompt_mutex = Arc::new(Mutex::new(()));
+    Arc::new(move |req: &AgentSignPrompt| {
+        let _guard = prompt_mutex
+            .lock()
+            .map_err(|_| SentinelError::Security("CLI PIN prompt lock poisoned".into()))?;
+
+        let has_gui = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
         if has_gui && find_system_pinentry_binary().is_some() {
-            return prompt_pin_via_system_pinentry(req);
+            match prompt_pin_via_system_pinentry(req) {
+                Ok(opt) => return Ok(opt),
+                Err(_) => {
+                    // Fall through to zenity / TTY only on helper failure (never on explicit Cancel).
+                }
+            }
         }
 
         let warn = if req.final_try_warning {
@@ -1280,31 +1598,68 @@ pub fn default_cli_pin_prompt() -> PinPromptFn {
         } else {
             ""
         };
+        let host_phrase = match (req.target_host.as_deref(), req.is_forwarded) {
+            (Some(h), true) => format!(" (FORWARDED via {})", sanitize_terminal(h)),
+            (Some(h), false) => format!(" on {}", sanitize_terminal(h)),
+            (None, true) => " (FORWARDED)".to_string(),
+            (None, false) => String::new(),
+        };
         let prompt_text = format!(
-            "Sentinel Zero Trust CAC PIN ({} / {}){warn}: ",
-            req.key_label, req.algorithm
+            "Sentinel Zero Trust CAC PIN{host_phrase} ({} / {}){warn}: ",
+            sanitize_terminal(&req.key_label),
+            sanitize_terminal(&req.algorithm)
         );
 
-        if has_gui && Path::new("/usr/bin/zenity").is_file() {
+        if (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some())
+            && let Ok(zenity) = resolve_system_binary(&["/usr/bin/zenity"])
+        {
             let title = format!("Sentinel{warn}");
             let body = format!(
-                "Enter your DoD CAC PIN to authorize {} signing with {}:",
-                req.algorithm, req.key_label
+                "Enter your DoD CAC PIN to authorize{} {} signing with {}:",
+                host_phrase,
+                sanitize_terminal(&req.algorithm),
+                sanitize_terminal(&req.key_label)
             );
-            let out = Command::new("/usr/bin/zenity")
-                .args(["--entry", "--hide-text", "--title", &title, "--text", &body])
-                .output()?;
+            let mut cmd = Command::new(&zenity);
+            cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
+                "--entry",
+                "--hide-text",
+                "--no-markup",
+                "--title",
+                &title,
+                "--text",
+                &body,
+            ]);
+            for key in [
+                "WAYLAND_DISPLAY",
+                "DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "HOME",
+                "USER",
+                "LANG",
+                "LC_ALL",
+            ] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+            let out = cmd.output()?;
+            let mut raw = out.stdout;
             if !out.status.success() {
+                zeroize_vec_full(&mut raw);
                 return Ok(None);
             }
-            let mut raw = out.stdout;
             while matches!(raw.last(), Some(b'\n' | b'\r')) {
                 raw.pop();
             }
             if raw.is_empty() {
+                zeroize_vec_full(&mut raw);
                 return Ok(None);
             }
-            return Ok(Some(PinBuffer::from_bytes(raw)));
+            let pin = PinBuffer::try_from_bytes(&raw)?;
+            zeroize_vec_full(&mut raw);
+            return Ok(Some(pin));
         }
 
         let pin = read_pin_from_tty(&prompt_text)?;
@@ -1319,27 +1674,72 @@ fn prepare_private_socket_dir(socket_path: &Path) -> Result<()> {
     let parent = socket_path
         .parent()
         .ok_or_else(|| SentinelError::InvalidInput("agent socket has no parent dir".into()))?;
-    if !parent.exists() {
-        fs::create_dir_all(parent)?;
-    }
-    let meta = fs::symlink_metadata(parent)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+
+    // Refuse putting sockets directly inside shared/system/home root directories so Sentinel
+    // can never `chmod 0700 /tmp` or mutate permissions on `$HOME` or `$XDG_RUNTIME_DIR`.
+    let forbidden_direct = [
+        Some(PathBuf::from("/")),
+        Some(PathBuf::from("/tmp")),
+        Some(PathBuf::from("/var/tmp")),
+        Some(PathBuf::from("/run")),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    ];
+    if forbidden_direct.iter().flatten().any(|f| f == parent) {
         return Err(SentinelError::Security(format!(
-            "refusing non-directory agent socket parent: {}",
+            "refusing to bind Sentinel socket directly inside shared/root directory {}; use a dedicated private subdirectory",
             parent.display()
         )));
     }
-    if meta.uid() != current_euid() {
-        return Err(SentinelError::Security(format!(
-            "agent socket dir {} not owned by current user",
-            parent.display()
-        )));
+
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(SentinelError::Security(format!(
+                    "refusing non-directory agent socket parent: {}",
+                    parent.display()
+                )));
+            }
+            if meta.uid() != current_euid() {
+                return Err(SentinelError::Security(format!(
+                    "agent socket dir {} not owned by current user",
+                    parent.display()
+                )));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                return Err(SentinelError::Security(format!(
+                    "agent socket dir {} has overly permissive mode {:o} (must be 0700)",
+                    parent.display(),
+                    meta.mode() & 0o777
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            let meta = fs::symlink_metadata(parent)?;
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || meta.uid() != current_euid()
+            {
+                return Err(SentinelError::Security(format!(
+                    "failed to create private socket directory {}",
+                    parent.display()
+                )));
+            }
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => return Err(SentinelError::Io(e)),
     }
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
-fn remove_socket_if_owned(socket_path: &Path) -> Result<()> {
+fn remove_socket_if_owned_matching(
+    socket_path: &Path,
+    expected_dev_ino: Option<(u64, u64)>,
+) -> Result<()> {
     match fs::symlink_metadata(socket_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
@@ -1353,6 +1753,12 @@ fn remove_socket_if_owned(socket_path: &Path) -> Result<()> {
                     "refusing to remove socket owned by another UID at {}",
                     socket_path.display()
                 )));
+            }
+            if let Some((dev, ino)) = expected_dev_ino {
+                if meta.dev() != dev || meta.ino() != ino {
+                    // A newer daemon already replaced this socket; never unlink it!
+                    return Ok(());
+                }
             }
             fs::remove_file(socket_path)?;
             Ok(())
@@ -1398,18 +1804,24 @@ fn verify_peer_uid(stream: &UnixStream) -> Result<i32> {
 fn handle_agent_connection(
     mut stream: UnixStream,
     peer_pid: i32,
+    stop: &Arc<AtomicBool>,
     module: &Arc<Mutex<Pkcs11Module>>,
     pin_prompt: &PinPromptFn,
     on_event: &Option<ActivityEventFn>,
     pin_timeout_secs: &Arc<AtomicU64>,
+    lock_epoch: &Arc<AtomicU64>,
     cached_pins: &Arc<Mutex<ScopedPinCache>>,
     audit: &AuditSink,
     socket_path: &Path,
 ) {
     let peer_target = resolve_peer_ssh_target(peer_pid);
     let mut bound_hostkey_fp: Option<String> = None;
+    let mut is_forwarded = false;
 
-    while let Ok((msg_type, payload)) = read_agent_message(&mut stream) {
+    while !stop.load(Ordering::SeqCst) {
+        let Ok((msg_type, payload)) = read_agent_message(&mut stream) else {
+            break;
+        };
         let reply = match msg_type {
             SSH_AGENTC_REQUEST_IDENTITIES => {
                 let ids = module
@@ -1420,8 +1832,14 @@ fn handle_agent_connection(
                 encode_identities_answer(&ids)
             }
             SSH_AGENTC_EXTENSION => {
-                if let Some(fp) = parse_session_bind_hostkey_fp(&payload) {
-                    bound_hostkey_fp = Some(fp);
+                if let Some((fp, fwd)) = parse_session_bind_extension(&payload) {
+                    // Reject silent mid-connection rebinding to a different hostkey.
+                    if bound_hostkey_fp.is_none() {
+                        bound_hostkey_fp = Some(fp);
+                        is_forwarded = fwd;
+                    } else if fwd {
+                        is_forwarded = true;
+                    }
                 }
                 vec![SSH_AGENT_EXTENSION_FAILURE]
             }
@@ -1430,15 +1848,18 @@ fn handle_agent_connection(
                 peer_pid,
                 peer_target.as_deref(),
                 bound_hostkey_fp.as_deref(),
+                is_forwarded,
                 module,
                 pin_prompt,
                 on_event,
                 pin_timeout_secs,
+                lock_epoch,
                 cached_pins,
                 audit,
                 socket_path,
             ),
             SSH_AGENTC_LOCK | SSH_AGENTC_REMOVE_ALL_IDENTITIES => {
+                lock_epoch.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut guard) = cached_pins.lock() {
                     guard.clear_all();
                 }
@@ -1454,7 +1875,7 @@ fn handle_agent_connection(
 }
 
 /// Extract the target SSH host from `/proc/<pid>/cmdline` for a same-UID peer process
-/// so timed PIN caches stay strictly isolated per target server and never bleed across hosts.
+/// so timed PIN caches stay isolated per target server and prompts show the target host.
 fn resolve_peer_ssh_target(peer_pid: i32) -> Option<String> {
     if peer_pid <= 0 {
         return None;
@@ -1475,16 +1896,41 @@ fn parse_ssh_cmdline_target(args: &[String]) -> Option<String> {
         .to_ascii_lowercase();
 
     if bin == "scp" {
-        for arg in args.iter().skip(1) {
-            if arg.starts_with('-') || arg.starts_with('/') || arg.starts_with('.') {
-                continue;
-            }
-            if let Some((left, _)) = arg.split_once(':') {
-                let host = normalize_target_host(left);
-                if !host.is_empty() {
-                    return Some(host);
+        const SCP_OPTS_WITH_ARG: &[char] = &['c', 'D', 'F', 'i', 'J', 'l', 'o', 'P', 'S'];
+        let mut i = 1usize;
+        let mut after_dd = false;
+        while i < args.len() {
+            let tok = args[i].as_str();
+            if !after_dd {
+                if tok == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if tok.starts_with('-') && tok.len() >= 2 {
+                    let mut consumes_next = false;
+                    let chars: Vec<char> = tok[1..].chars().collect();
+                    for (idx, &ch) in chars.iter().enumerate() {
+                        if SCP_OPTS_WITH_ARG.contains(&ch) {
+                            if idx + 1 == chars.len() {
+                                consumes_next = true;
+                            }
+                            break;
+                        }
+                    }
+                    i += if consumes_next { 2 } else { 1 };
+                    continue;
                 }
             }
+            if !tok.starts_with('/') && !tok.starts_with('.') {
+                if let Some((left, _)) = tok.split_once(':') {
+                    let host = normalize_target_host(left);
+                    if !host.is_empty() {
+                        return Some(host);
+                    }
+                }
+            }
+            i += 1;
         }
         return None;
     }
@@ -1493,13 +1939,14 @@ fn parse_ssh_cmdline_target(args: &[String]) -> Option<String> {
         return None;
     }
 
-    // OpenSSH options that consume a following argument token.
+    // OpenSSH options that consume an argument token (handles bundled flags like `-tl user host`).
     const OPTS_WITH_ARG: &[char] = &[
         'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'P', 'p', 'Q',
         'R', 'S', 'W', 'w',
     ];
 
     let mut i = 1usize;
+    let mut explicit_port: Option<String> = None;
     let mut after_double_dash = false;
     while i < args.len() {
         let tok = args[i].as_str();
@@ -1510,26 +1957,42 @@ fn parse_ssh_cmdline_target(args: &[String]) -> Option<String> {
                 continue;
             }
             if tok.starts_with('-') && tok.len() >= 2 {
-                let flag_chars: Vec<char> = tok[1..].chars().collect();
-                if let Some(&first) = flag_chars.first() {
-                    if OPTS_WITH_ARG.contains(&first) {
-                        // Separate arg only when option is not bundled (e.g., `-p 22` vs `-p22`).
-                        if flag_chars.len() == 1 {
-                            i += 2;
-                        } else {
-                            i += 1;
+                let chars: Vec<char> = tok[1..].chars().collect();
+                let mut consumes_next = false;
+                for (idx, &ch) in chars.iter().enumerate() {
+                    if OPTS_WITH_ARG.contains(&ch) {
+                        if ch == 'p' || ch == 'P' {
+                            let val = if idx + 1 < chars.len() {
+                                chars[idx + 1..].iter().collect::<String>()
+                            } else {
+                                args.get(i + 1).cloned().unwrap_or_default()
+                            };
+                            if val.bytes().all(|b| b.is_ascii_digit())
+                                && !val.is_empty()
+                                && val != "22"
+                            {
+                                explicit_port = Some(val);
+                            }
                         }
-                        continue;
+                        if idx + 1 == chars.len() {
+                            consumes_next = true;
+                        }
+                        break;
                     }
                 }
-                i += 1;
+                i += if consumes_next { 2 } else { 1 };
                 continue;
             }
         }
 
-        let host = normalize_target_host(tok);
+        let mut host = normalize_target_host(tok);
         if !host.is_empty() {
-            return Some(host);
+            if let Some(p) = explicit_port {
+                if !host.contains(':') {
+                    host = format!("{host}:{p}");
+                }
+            }
+            return Some(truncate_chars(&host, 128));
         }
         i += 1;
     }
@@ -1542,17 +2005,36 @@ fn normalize_target_host(raw: &str) -> String {
         .rsplit_once('@')
         .map(|(_, h)| h)
         .unwrap_or(without_scheme);
-    let host_part = if let Some(rest) = after_at.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
+    let cleaned = if let Some(rest) = after_at.strip_prefix('[') {
+        if let Some((ip6, tail)) = rest.split_once(']') {
+            if let Some(port) = tail.strip_prefix(':') {
+                if !port.is_empty() && port != "22" && port.bytes().all(|b| b.is_ascii_digit()) {
+                    format!("[{ip6}]:{port}")
+                } else {
+                    ip6.to_string()
+                }
+            } else {
+                ip6.to_string()
+            }
+        } else {
+            rest.to_string()
+        }
     } else if after_at.matches(':').count() == 1 {
-        after_at.split(':').next().unwrap_or(after_at)
+        let (h, p) = after_at.split_once(':').unwrap_or((after_at, ""));
+        if !p.is_empty() && p != "22" && p.bytes().all(|b| b.is_ascii_digit()) {
+            format!("{h}:{p}")
+        } else {
+            h.to_string()
+        }
     } else {
-        after_at
+        after_at.to_string()
     };
-    sanitize_terminal(host_part.trim()).to_ascii_lowercase()
+    truncate_chars(&sanitize_terminal(cleaned.trim()).to_ascii_lowercase(), 128)
 }
 
-fn parse_session_bind_hostkey_fp(payload: &[u8]) -> Option<String> {
+/// Parse OpenSSH `session-bind@openssh.com` extension payload, returning the full 64-hex
+/// SHA-256 digest of the server hostkey blob and whether this channel is forwarded (`is_forwarding`).
+fn parse_session_bind_extension(payload: &[u8]) -> Option<(String, bool)> {
     let mut pos = 0usize;
     let ext_name = read_ssh_string(payload, &mut pos).ok()?;
     if ext_name != b"session-bind@openssh.com" {
@@ -1562,8 +2044,12 @@ fn parse_session_bind_hostkey_fp(payload: &[u8]) -> Option<String> {
     if hostkey_blob.is_empty() {
         return None;
     }
+    // Consume session_identifier and signature strings per PROTOCOL.agent.
+    let _session_id = read_ssh_string(payload, &mut pos).ok()?;
+    let _signature = read_ssh_string(payload, &mut pos).ok()?;
+    let is_forwarding = payload.get(pos).map(|&b| b != 0).unwrap_or(false);
     let digest = sha256_hex(hostkey_blob).ok()?;
-    Some(digest.chars().take(16).collect())
+    Some((digest, is_forwarding))
 }
 
 fn build_pin_cache_scope(
@@ -1588,10 +2074,12 @@ fn handle_sign_request(
     peer_pid: i32,
     peer_target: Option<&str>,
     bound_hostkey_fp: Option<&str>,
+    is_forwarded: bool,
     module: &Arc<Mutex<Pkcs11Module>>,
     pin_prompt: &PinPromptFn,
     on_event: &Option<ActivityEventFn>,
     pin_timeout_secs: &Arc<AtomicU64>,
+    lock_epoch: &Arc<AtomicU64>,
     cached_pins: &Arc<Mutex<ScopedPinCache>>,
     audit: &AuditSink,
     socket_path: &Path,
@@ -1628,7 +2116,7 @@ fn handle_sign_request(
 
     let host_label = peer_target
         .map(ToString::to_string)
-        .or_else(|| bound_hostkey_fp.map(|fp| format!("hostkey:{fp}")));
+        .or_else(|| bound_hostkey_fp.map(|fp| format!("hostkey:{}", &fp[..fp.len().min(16)])));
     let scope_key = build_pin_cache_scope(
         &identity.token_serial,
         peer_target,
@@ -1654,6 +2142,7 @@ fn handle_sign_request(
         return vec![SSH_AGENT_FAILURE];
     }
 
+    let pre_epoch = lock_epoch.load(Ordering::SeqCst);
     let timeout_secs = pin_timeout_secs.load(Ordering::SeqCst);
     let mut from_cache = false;
     let pin_opt: Option<PinBuffer> = if timeout_secs > 0 {
@@ -1676,6 +2165,7 @@ fn handle_sign_request(
                 token_label: identity.token_label.clone(),
                 algorithm: algo_label.to_string(),
                 target_host: host_label.clone(),
+                is_forwarded,
                 final_try_warning: final_try,
                 retries_low_warning: low_try,
                 peer_pid,
@@ -1730,24 +2220,32 @@ fn handle_sign_request(
 
     match sign_res {
         Ok((algo_name, sig_bytes)) => {
-            if timeout_secs > 0 && !from_cache {
+            // Re-check timeout and lock_epoch under the cache lock to prevent post-lock or
+            // post-card-removal TOCTOU caching races.
+            let current_timeout = pin_timeout_secs.load(Ordering::SeqCst);
+            if current_timeout > 0 && !from_cache {
                 if let Ok(mut guard) = cached_pins.lock() {
-                    guard.insert(
-                        scope_key.clone(),
-                        PinBuffer::from_bytes(pin.expose_bytes().to_vec()),
-                        bound_hostkey_fp.map(ToString::to_string),
-                        Instant::now() + Duration::from_secs(timeout_secs),
-                    );
+                    if lock_epoch.load(Ordering::SeqCst) == pre_epoch {
+                        if let Ok(cloned) = pin.try_clone() {
+                            guard.insert(
+                                scope_key.clone(),
+                                cloned,
+                                bound_hostkey_fp.map(ToString::to_string),
+                                Instant::now() + Duration::from_secs(current_timeout),
+                            );
+                        }
+                    }
                 }
             }
             drop(pin);
 
+            let fwd_tag = if is_forwarded { "[FORWARDED] " } else { "" };
             let target_prefix = host_label
                 .as_deref()
-                .map(|h| format!("{h} - "))
-                .unwrap_or_default();
+                .map(|h| format!("{fwd_tag}{h} - "))
+                .unwrap_or_else(|| fwd_tag.to_string());
             let detail = if from_cache {
-                format!("{target_prefix}Approved via host timer ({timeout_secs}s)")
+                format!("{target_prefix}Approved via host timer ({current_timeout}s)")
             } else {
                 format!("{target_prefix}Approved via fresh CAC PIN")
             };
@@ -1764,7 +2262,7 @@ fn handle_sign_request(
                 AuditPhase::Completed,
                 &socket_path.to_string_lossy(),
                 &format!(
-                    "signed SSH challenge using {} ({algo_name}, target={}, cached={from_cache})",
+                    "signed SSH challenge using {} ({algo_name}, target={}, forwarded={is_forwarded}, cached={from_cache})",
                     identity.comment,
                     host_label.as_deref().unwrap_or("unknown")
                 ),
@@ -1773,6 +2271,7 @@ fn handle_sign_request(
         }
         Err(e) => {
             // Never retain cached PINs after an authentication failure.
+            lock_epoch.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut guard) = cached_pins.lock() {
                 guard.clear_all();
             }
@@ -1810,11 +2309,8 @@ fn emit_event(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let hh = (secs / 3600) % 24;
-        let mm = (secs / 60) % 60;
-        let ss = secs % 60;
         cb(AgentActivityEvent {
-            timestamp_utc: format!("{hh:02}:{mm:02}:{ss:02} UTC"),
+            timestamp_utc: format_unix_rfc3339(secs),
             action: action.to_string(),
             key_label: key_label.to_string(),
             algorithm: algorithm.to_string(),
@@ -1849,7 +2345,10 @@ pub fn write_ssh_mpint(buf: &mut Vec<u8>, raw: &[u8]) {
 }
 
 fn read_ssh_string<'a>(input: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-    if *pos + 4 > input.len() {
+    let hdr_end = pos
+        .checked_add(4)
+        .ok_or_else(|| SentinelError::InvalidInput("ssh string len overflow".into()))?;
+    if hdr_end > input.len() {
         return Err(SentinelError::InvalidInput(
             "truncated ssh string len".into(),
         ));
@@ -1860,14 +2359,17 @@ fn read_ssh_string<'a>(input: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
         input[*pos + 2],
         input[*pos + 3],
     ]) as usize;
-    *pos += 4;
-    if *pos + len > input.len() {
+    *pos = hdr_end;
+    let body_end = pos
+        .checked_add(len)
+        .ok_or_else(|| SentinelError::InvalidInput("ssh string body overflow".into()))?;
+    if body_end > input.len() {
         return Err(SentinelError::InvalidInput(
             "truncated ssh string body".into(),
         ));
     }
-    let slice = &input[*pos..*pos + len];
-    *pos += len;
+    let slice = &input[*pos..body_end];
+    *pos = body_end;
     Ok(slice)
 }
 
@@ -1932,6 +2434,447 @@ fn write_agent_message<W: Write>(writer: &mut W, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Live status snapshot returned by a background `sentinel agent` over `control.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentControlStatus {
+    pub running: bool,
+    pub socket_path: String,
+    pub pin_timeout_secs: u64,
+    pub lock_on_removal: bool,
+    pub recent_events: Vec<AgentActivityEvent>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum AgentControlRequest {
+    Status,
+    SetTimeout { secs: u64 },
+    LockNow,
+    SetLockOnRemoval { enabled: bool },
+    Stop,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AgentControlResponse {
+    ok: bool,
+    message: String,
+    status: Option<AgentControlStatus>,
+}
+
+/// Handle to stop and join the same-UID `control.sock` IPC listener cleanly.
+pub struct AgentControlServerHandle {
+    control_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    socket_identity: Option<(u64, u64)>,
+}
+
+impl AgentControlServerHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.control_path);
+        if let Ok(mut jg) = self.join_handle.lock() {
+            if let Some(jh) = jg.take() {
+                if jh.thread().id() != std::thread::current().id() {
+                    let _ = jh.join();
+                }
+            }
+        }
+        let _ = remove_socket_if_owned_matching(&self.control_path, self.socket_identity);
+    }
+}
+
+impl Drop for AgentControlServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Start a same-UID (`0600` + `SO_PEERCRED`) JSON control server on `control_path` with:
+/// - Bounded concurrent handlers (`MAX_CONTROL_CONNS = 8`) + strict 2s wall-clock deadline (anti-Slowloris)
+/// - Immutable `max_pin_timeout_secs` policy ceiling (prevents silent Zero Trust downgrade)
+/// - Optional `allow_ipc_stop` (`false` under `systemd --user` so stopping goes via `systemctl --user`)
+/// - Full Dread Ledger auditing of every policy mutation with `peer_pid`
+pub fn start_agent_control_server(
+    control_path: PathBuf,
+    agent_handle: ZeroTrustAgentHandle,
+    recent_events: Arc<Mutex<Vec<AgentActivityEvent>>>,
+    lock_on_removal: Arc<AtomicBool>,
+    max_pin_timeout_secs: u64,
+    allow_ipc_stop: bool,
+    audit: AuditSink,
+) -> Result<AgentControlServerHandle> {
+    prepare_private_socket_dir(&control_path)?;
+    remove_socket_if_owned_matching(&control_path, None)?;
+
+    let listener = UnixListener::bind(&control_path)?;
+    fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600))?;
+    let sock_identity = fs::symlink_metadata(&control_path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    listener.set_nonblocking(true)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let path_c = control_path.clone();
+    let active_conns = Arc::new(AtomicUsize::new(0));
+
+    let jh = std::thread::Builder::new()
+        .name("sentinel-agent-ctl".to_string())
+        .spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) && !agent_handle.is_stopped() {
+                let mut pfd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: Valid single pollfd pointer for 250ms wake interval.
+                let prc = unsafe { libc::poll(&mut pfd, 1, 250) };
+                if stop_c.load(Ordering::SeqCst) || agent_handle.is_stopped() {
+                    break;
+                }
+                if prc <= 0 {
+                    continue;
+                }
+
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stop_c.load(Ordering::SeqCst) || agent_handle.is_stopped() {
+                            break;
+                        }
+                        if active_conns.load(Ordering::SeqCst) >= MAX_CONTROL_CONNS {
+                            drop(stream);
+                            continue;
+                        }
+                        active_conns.fetch_add(1, Ordering::SeqCst);
+                        let conns_w = Arc::clone(&active_conns);
+                        let agent_w = agent_handle.clone();
+                        let events_w = Arc::clone(&recent_events);
+                        let lock_w = Arc::clone(&lock_on_removal);
+                        let stop_w = Arc::clone(&stop_c);
+                        let audit_w = audit.clone();
+                        let ctl_path_w = path_c.clone();
+
+                        let spawn_res = std::thread::Builder::new()
+                            .name("sentinel-ctl-req".to_string())
+                            .spawn(move || {
+                                struct CtlConnGuard(Arc<AtomicUsize>);
+                                impl Drop for CtlConnGuard {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::SeqCst);
+                                    }
+                                }
+                                let _cg = CtlConnGuard(conns_w);
+                                handle_control_client(
+                                    stream,
+                                    &agent_w,
+                                    &events_w,
+                                    &lock_w,
+                                    &stop_w,
+                                    max_pin_timeout_secs,
+                                    allow_ipc_stop,
+                                    &audit_w,
+                                    &ctl_path_w,
+                                );
+                            });
+                        if spawn_res.is_err() {
+                            active_conns.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            let _ = remove_socket_if_owned_matching(&path_c, sock_identity);
+        })?;
+
+    Ok(AgentControlServerHandle {
+        control_path,
+        stop,
+        join_handle: Mutex::new(Some(jh)),
+        socket_identity: sock_identity,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_control_client(
+    mut stream: UnixStream,
+    agent_handle: &ZeroTrustAgentHandle,
+    recent_events: &Arc<Mutex<Vec<AgentActivityEvent>>>,
+    lock_on_removal: &Arc<AtomicBool>,
+    stop_flag: &Arc<AtomicBool>,
+    max_pin_timeout_secs: u64,
+    allow_ipc_stop: bool,
+    audit: &AuditSink,
+    ctl_path: &Path,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let Ok(peer_pid) = verify_peer_uid(&stream) else {
+        return;
+    };
+
+    // Strict 2-second total wall-clock deadline prevents 1-byte-at-a-time Slowloris stalls.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut raw = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while raw.len() < 4096 && Instant::now() < deadline {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                raw.push(byte[0]);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let Ok(text) = String::from_utf8(raw) else {
+        return;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let resp = match serde_json::from_str::<AgentControlRequest>(trimmed) {
+        Ok(AgentControlRequest::Status) => AgentControlResponse {
+            ok: true,
+            message: "ok".to_string(),
+            status: Some(snapshot_control_status(
+                agent_handle,
+                recent_events,
+                lock_on_removal,
+            )),
+        },
+        Ok(AgentControlRequest::SetTimeout { secs }) => {
+            if secs > max_pin_timeout_secs {
+                audit.record_outcome_safe(
+                    "agent.control",
+                    AuditPhase::Denied,
+                    &ctl_path.to_string_lossy(),
+                    &format!(
+                        "peer_pid={peer_pid} attempted to raise pin_timeout to {secs}s above policy ceiling {max_pin_timeout_secs}s"
+                    ),
+                );
+                AgentControlResponse {
+                    ok: false,
+                    message: format!(
+                        "timeout {secs}s exceeds policy ceiling of {max_pin_timeout_secs}s"
+                    ),
+                    status: None,
+                }
+            } else {
+                agent_handle.set_pin_timeout_secs(secs);
+                audit.record_outcome_safe(
+                    "agent.control",
+                    AuditPhase::Completed,
+                    &ctl_path.to_string_lossy(),
+                    &format!("peer_pid={peer_pid} set pin_timeout_secs={secs}"),
+                );
+                AgentControlResponse {
+                    ok: true,
+                    message: format!("updated pin_timeout_secs={secs}"),
+                    status: Some(snapshot_control_status(
+                        agent_handle,
+                        recent_events,
+                        lock_on_removal,
+                    )),
+                }
+            }
+        }
+        Ok(AgentControlRequest::LockNow) => {
+            agent_handle.lock_now();
+            audit.record_outcome_safe(
+                "agent.control",
+                AuditPhase::Completed,
+                &ctl_path.to_string_lossy(),
+                &format!("peer_pid={peer_pid} scrubbed cached PINs via LockNow"),
+            );
+            AgentControlResponse {
+                ok: true,
+                message: "scrubbed cached PINs".to_string(),
+                status: Some(snapshot_control_status(
+                    agent_handle,
+                    recent_events,
+                    lock_on_removal,
+                )),
+            }
+        }
+        Ok(AgentControlRequest::SetLockOnRemoval { enabled }) => {
+            lock_on_removal.store(enabled, Ordering::SeqCst);
+            audit.record_outcome_safe(
+                "agent.control",
+                AuditPhase::Completed,
+                &ctl_path.to_string_lossy(),
+                &format!("peer_pid={peer_pid} synced lock_on_removal={enabled}"),
+            );
+            AgentControlResponse {
+                ok: true,
+                message: format!("lock_on_removal={enabled}"),
+                status: Some(snapshot_control_status(
+                    agent_handle,
+                    recent_events,
+                    lock_on_removal,
+                )),
+            }
+        }
+        Ok(AgentControlRequest::Stop) => {
+            if !allow_ipc_stop {
+                audit.record_outcome_safe(
+                    "agent.control",
+                    AuditPhase::Denied,
+                    &ctl_path.to_string_lossy(),
+                    &format!("peer_pid={peer_pid} denied IPC Stop on systemd-managed agent"),
+                );
+                AgentControlResponse {
+                    ok: false,
+                    message: "agent is managed by systemd; stop via 'systemctl --user stop sentinel-agent.service'".to_string(),
+                    status: None,
+                }
+            } else {
+                audit.record_outcome_safe(
+                    "agent.control",
+                    AuditPhase::Completed,
+                    &ctl_path.to_string_lossy(),
+                    &format!("peer_pid={peer_pid} stopped agent via control socket"),
+                );
+                agent_handle.stop();
+                stop_flag.store(true, Ordering::SeqCst);
+                AgentControlResponse {
+                    ok: true,
+                    message: "stopping agent".to_string(),
+                    status: None,
+                }
+            }
+        }
+        Err(_) => AgentControlResponse {
+            ok: false,
+            message: "invalid control request".to_string(),
+            status: None,
+        },
+    };
+
+    if let Ok(json) = serde_json::to_string(&resp) {
+        let _ = writeln!(stream, "{json}");
+        let _ = stream.flush();
+    }
+}
+
+fn snapshot_control_status(
+    agent_handle: &ZeroTrustAgentHandle,
+    recent_events: &Arc<Mutex<Vec<AgentActivityEvent>>>,
+    lock_on_removal: &Arc<AtomicBool>,
+) -> AgentControlStatus {
+    let events = recent_events.lock().map(|g| g.clone()).unwrap_or_default();
+    AgentControlStatus {
+        running: !agent_handle.is_stopped(),
+        socket_path: agent_handle.socket_path.to_string_lossy().to_string(),
+        pin_timeout_secs: agent_handle.pin_timeout_secs(),
+        lock_on_removal: lock_on_removal.load(Ordering::SeqCst),
+        recent_events: events,
+    }
+}
+
+fn send_control_request(
+    control_path: &Path,
+    req: &AgentControlRequest,
+) -> Result<AgentControlResponse> {
+    let mut stream = UnixStream::connect(control_path)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    // Verify the listening server process belongs to our own UID before trusting its response.
+    let _ = verify_peer_uid(&stream)?;
+    let payload = serde_json::to_string(req)
+        .map_err(|e| SentinelError::Io(std::io::Error::other(e.to_string())))?;
+    writeln!(stream, "{payload}")?;
+    stream.flush()?;
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream.take(64 * 1024));
+    reader.read_line(&mut line)?;
+    let resp: AgentControlResponse = serde_json::from_str(line.trim())
+        .map_err(|e| SentinelError::Security(format!("malformed agent control response: {e}")))?;
+    if !resp.ok {
+        return Err(SentinelError::InvalidInput(resp.message));
+    }
+    Ok(resp)
+}
+
+/// Query an already-running background `sentinel agent` via `control.sock`.
+pub fn query_running_agent(control_path: &Path) -> Option<AgentControlStatus> {
+    send_control_request(control_path, &AgentControlRequest::Status)
+        .ok()
+        .and_then(|r| r.status)
+}
+
+/// Update `pin_timeout_secs` on an already-running background `sentinel agent`.
+pub fn send_agent_set_timeout(control_path: &Path, secs: u64) -> Result<AgentControlStatus> {
+    send_control_request(control_path, &AgentControlRequest::SetTimeout { secs })?
+        .status
+        .ok_or_else(|| SentinelError::Io(std::io::Error::other("missing status in response")))
+}
+
+/// Scrub all cached per-host PINs on an already-running background `sentinel agent`.
+pub fn send_agent_lock_now(control_path: &Path) -> Result<()> {
+    let _ = send_control_request(control_path, &AgentControlRequest::LockNow)?;
+    Ok(())
+}
+
+/// Sync the live `lock_on_removal` flag on an already-running background `sentinel agent`.
+pub fn send_agent_set_lock_on_removal(control_path: &Path, enabled: bool) -> Result<()> {
+    let _ = send_control_request(
+        control_path,
+        &AgentControlRequest::SetLockOnRemoval { enabled },
+    )?;
+    Ok(())
+}
+
+static AGENT_TERM_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_agent_term_signal(_sig: libc::c_int) {
+    AGENT_TERM_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+/// Install an async-signal-safe `SIGINT`/`SIGTERM`/`SIGHUP` handler via `libc::sigaction`
+/// (`sa_flags = 0`) for headless `sentinel agent` so `systemctl --user stop` exits cleanly.
+pub fn install_agent_termination_handler() {
+    AGENT_TERM_SIGNAL.store(false, Ordering::SeqCst);
+    // SAFETY: Async-signal-safe handler performing only an atomic store.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_agent_term_signal as *const () as usize;
+        sa.sa_flags = 0;
+        let _ = libc::sigemptyset(&mut sa.sa_mask);
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+    }
+}
+
+/// Returns `true` once `SIGINT` or `SIGTERM` has been received.
+pub fn agent_termination_requested() -> bool {
+    AGENT_TERM_SIGNAL.load(Ordering::SeqCst)
+}
+
+/// Ask an already-running background `sentinel agent` to stop cleanly.
+pub fn send_agent_stop(control_path: &Path) -> Result<()> {
+    let _ = send_control_request(control_path, &AgentControlRequest::Stop)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1976,10 +2919,25 @@ mod tests {
                 "sentinel@192.168.122.74",
                 "sudo id"
             ])),
-            Some("192.168.122.74".to_string())
+            Some("192.168.122.74:2222".to_string())
+        );
+        // Bundled flags with trailing value option MUST NOT treat the option value as hostname!
+        assert_eq!(
+            parse_ssh_cmdline_target(&s(&["ssh", "-tl", "admin", "192.168.0.217"])),
+            Some("192.168.0.217".to_string())
         );
         assert_eq!(
-            parse_ssh_cmdline_target(&s(&["scp", "/tmp/a.pub", "codefxr@192.168.0.217:/tmp/"])),
+            parse_ssh_cmdline_target(&s(&["ssh", "-tp", "2201", "127.0.0.1"])),
+            Some("127.0.0.1:2201".to_string())
+        );
+        assert_eq!(
+            parse_ssh_cmdline_target(&s(&[
+                "scp",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "/tmp/a.pub",
+                "codefxr@192.168.0.217:/tmp/"
+            ])),
             Some("192.168.0.217".to_string())
         );
 
@@ -1996,9 +2954,72 @@ mod tests {
         // Same host + same hostkey hits cache; different host MUST miss!
         assert!(cache.get_valid(&rocky, Some("fp_rocky")).is_some());
         assert!(cache.get_valid(&ubuntu, None).is_none());
+        // Unbound caller (`None`) MUST NOT downgrade/reuse a hostkey-bound cache entry!
+        assert!(cache.get_valid(&rocky, None).is_none());
         // Hostkey mismatch on same host alias invalidates and forces a fresh PIN prompt.
         assert!(cache.get_valid(&rocky, Some("fp_impostor")).is_none());
         assert!(cache.get_valid(&rocky, Some("fp_rocky")).is_none());
+    }
+
+    #[test]
+    fn control_socket_round_trips_status_timeout_lock_and_stop() {
+        let tmp = crate::security::PrivateTempDir::new("sentinel-ctl-test").unwrap();
+        let ctl_sock = tmp.path().join("control.sock");
+        let fake_agent_sock = tmp.path().join("agent.sock");
+        let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+
+        let handle = ZeroTrustAgentHandle {
+            socket_path: fake_agent_sock.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            pin_timeout_secs: Arc::new(AtomicU64::new(0)),
+            lock_epoch: Arc::new(AtomicU64::new(1)),
+            cached_pins: Arc::new(Mutex::new(ScopedPinCache::default())),
+            join_handle: Arc::new(Mutex::new(None)),
+            socket_identity: None,
+        };
+        let events = Arc::new(Mutex::new(vec![AgentActivityEvent {
+            timestamp_utc: "2026-12-30T22:00:00Z".to_string(),
+            action: "sign".to_string(),
+            key_label: "PIV Authentication".to_string(),
+            algorithm: "rsa-sha2-256".to_string(),
+            outcome: "APPROVED".to_string(),
+            detail: "192.168.0.217 - Approved via fresh CAC PIN".to_string(),
+        }]));
+        let lock_flag = Arc::new(AtomicBool::new(false));
+
+        let srv = start_agent_control_server(
+            ctl_sock.clone(),
+            handle.clone(),
+            events,
+            Arc::clone(&lock_flag),
+            300,
+            true,
+            audit.clone(),
+        )
+        .unwrap();
+
+        let st = query_running_agent(&ctl_sock).expect("status should succeed");
+        assert!(st.running);
+        assert_eq!(st.pin_timeout_secs, 0);
+        assert!(!st.lock_on_removal);
+        assert_eq!(st.recent_events.len(), 1);
+
+        let st2 = send_agent_set_timeout(&ctl_sock, 60).unwrap();
+        assert_eq!(st2.pin_timeout_secs, 60);
+        assert_eq!(handle.pin_timeout_secs(), 60);
+
+        // Policy ceiling (300s) MUST reject raising timeout to 3600s!
+        assert!(send_agent_set_timeout(&ctl_sock, 3600).is_err());
+
+        send_agent_set_lock_on_removal(&ctl_sock, true).unwrap();
+        assert!(lock_flag.load(Ordering::SeqCst));
+
+        send_agent_lock_now(&ctl_sock).unwrap();
+        send_agent_stop(&ctl_sock).unwrap();
+        assert!(handle.is_stopped());
+
+        srv.stop();
+        assert!(audit.verify_chain().unwrap().valid);
     }
 
     #[test]

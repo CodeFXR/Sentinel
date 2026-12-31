@@ -328,6 +328,8 @@ fn sssd_ifp_responder_installed() -> bool {
         "/usr/libexec/sssd/sssd_ifp",
         "/usr/lib/x86_64-linux-gnu/sssd/sssd_ifp",
         "/usr/lib/aarch64-linux-gnu/sssd/sssd_ifp",
+        "/usr/lib/powerpc64le-linux-gnu/sssd/sssd_ifp",
+        "/usr/lib/s390x-linux-gnu/sssd/sssd_ifp",
         "/usr/lib/sssd/sssd_ifp",
     ];
     CANDIDATES.iter().any(|p| Path::new(p).is_file())
@@ -338,10 +340,14 @@ fn sssd_proxy_provider_installed() -> bool {
         "/usr/lib64/sssd/libsss_proxy.so",
         "/usr/lib/x86_64-linux-gnu/sssd/libsss_proxy.so",
         "/usr/lib/aarch64-linux-gnu/sssd/libsss_proxy.so",
+        "/usr/lib/powerpc64le-linux-gnu/sssd/libsss_proxy.so",
+        "/usr/lib/s390x-linux-gnu/sssd/libsss_proxy.so",
         "/usr/lib/sssd/libsss_proxy.so",
     ];
     CANDIDATES.iter().any(|p| Path::new(p).is_file())
 }
+
+const PRIOR_AUTHSELECT_STATE_PATH: &str = "/var/lib/sentinel/prior-authselect-profile";
 
 fn render_sssd_dropin_merged_with_ifp(
     opts: &HostConfigureOptions,
@@ -746,21 +752,30 @@ pub fn configure_host_logon(
     )?;
 
     let mut warnings = Vec::new();
+    if apply_host_services && !include_ifp {
+        warnings.push(
+            "SSSD InfoPipe responder (sssd_ifp / sssd-dbus) is not installed; omitted 'ifp' from [sssd] services (install sssd-dbus if enabling Cockpit CAC)."
+                .to_string(),
+        );
+    }
     if opts.mode == HostAuthMode::Local
         && platform.sssd_local_mode == SssdLocalMode::ShadowutilsProxy
         && apply_host_services
         && !sssd_proxy_provider_installed()
     {
-        if opts.dry_run {
-            warnings.push(
-                "SSSD local proxy provider (libsss_proxy.so) is not installed; install 'sssd-proxy' and 'sssd-tools' before running without --dry-run."
-                    .to_string(),
-            );
+        let install_hint = if platform.package_manager == "apt" {
+            "sudo apt install -y sssd-proxy sssd-tools"
         } else {
-            return Err(SentinelError::InvalidInput(
-                "SSSD local proxy provider (libsss_proxy.so) is not installed; run: sudo dnf install -y sssd-proxy sssd-tools"
-                    .to_string(),
+            "sudo dnf install -y sssd-proxy sssd-tools"
+        };
+        if opts.dry_run {
+            warnings.push(format!(
+                "SSSD local proxy provider (libsss_proxy.so) is not installed; run '{install_hint}' before applying without --dry-run."
             ));
+        } else {
+            return Err(SentinelError::InvalidInput(format!(
+                "SSSD local proxy provider (libsss_proxy.so) is not installed; run: {install_hint}"
+            )));
         }
     }
     if opts.ocsp_policy == OcspPolicy::Disabled {
@@ -809,19 +824,28 @@ pub fn configure_host_logon(
 
     if apply_host_services {
         if let Some(conf_d) = sssd_dropin_path.parent() {
-            if conf_d.exists() {
-                if let Err(err) = verify_sssd_conf_dir(conf_d) {
-                    audit.record_outcome_safe(
-                        "host.configure",
-                        AuditPhase::Denied,
-                        &conf_d.to_string_lossy(),
-                        &err.to_string(),
-                    );
-                    return Err(err);
+            match fs::symlink_metadata(conf_d) {
+                Ok(_) => {
+                    if let Err(err) = verify_sssd_conf_dir(conf_d) {
+                        audit.record_outcome_safe(
+                            "host.configure",
+                            AuditPhase::Denied,
+                            &conf_d.to_string_lossy(),
+                            &err.to_string(),
+                        );
+                        return Err(err);
+                    }
                 }
-            } else {
-                fs::create_dir_all(conf_d)?;
-                fs::set_permissions(conf_d, fs::Permissions::from_mode(0o700))?;
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = conf_d.parent() {
+                        if fs::symlink_metadata(parent).is_ok() {
+                            verify_sssd_conf_dir(parent)?;
+                        }
+                    }
+                    fs::create_dir_all(conf_d)?;
+                    fs::set_permissions(conf_d, fs::Permissions::from_mode(0o700))?;
+                }
+                Err(e) => return Err(SentinelError::Io(e)),
             }
         }
         if let Err(err) = validate_sssd_ca_db_file(&opts.sssd_ca_db) {
@@ -1135,8 +1159,9 @@ pub fn rollback_host_logon(
 
     let mut warnings = Vec::new();
     let res: Result<()> = (|| {
-        // 1. Disable PAM smart card enforcement FIRST so password login is guaranteed restored
-        //    before removing SSSD configuration.
+        // 1. Disable PAM smart card enforcement FIRST (and restore pre-migration authselect
+        //    profile if Sentinel migrated from e.g. Fedora Workstation `local`) so password login
+        //    is guaranteed restored before removing SSSD configuration.
         if apply_host_services {
             match platform.family {
                 DistroFamily::Rhel => disable_rhel_pam_smartcard()?,
@@ -1146,9 +1171,24 @@ pub fn rollback_host_logon(
         }
         // 2. Remove Sentinel's SSSD drop-in via pinned unlinkat.
         let _ = remove_file_pinned(sssd_dropin_path)?;
-        // 3. Restart SSSD cleanly if systemd is active.
+        // 3. Only restart SSSD if another SSSD config file still exists; on Fedora Workstation
+        //    where 90-sentinel-cac.conf was the sole SSSD config, restarting empty SSSD would fail.
         if apply_host_services {
-            restart_and_verify_sssd(no_restart, false, &mut warnings)?;
+            let sssd_root = sssd_dropin_path
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or_else(|| Path::new("/etc/sssd"));
+            if has_remaining_sssd_config(sssd_root) {
+                restart_and_verify_sssd(no_restart, false, &mut warnings)?;
+            } else if !no_restart && Path::new("/run/systemd/system").is_dir() {
+                if let Ok(systemctl) =
+                    resolve_system_binary(&["/usr/bin/systemctl", "/bin/systemctl"])
+                {
+                    let _ = sanitized_system_command(&systemctl)
+                        .args(["stop", "sssd"])
+                        .output();
+                }
+            }
         }
         Ok(())
     })();
@@ -1850,9 +1890,49 @@ fn restore_authselect_profile(tokens: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn has_remaining_sssd_config(sssd_root: &Path) -> bool {
+    if sssd_root.join("sssd.conf").is_file() {
+        return true;
+    }
+    if let Ok(rd) = fs::read_dir(sssd_root.join("conf.d")) {
+        for entry in rd.flatten() {
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("conf") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn disable_rhel_pam_smartcard() -> Result<()> {
     let authselect = resolve_system_binary(&["/usr/bin/authselect"])?;
+    // If Sentinel recorded a pre-migration authselect profile (e.g., Fedora Workstation `local`),
+    // restore it cleanly so rollback does not leave the host stranded on `sssd`.
+    let state_path = Path::new(PRIOR_AUTHSELECT_STATE_PATH);
+    if let Ok(bytes) = read_regular_file_fd_bounded(state_path, 4096) {
+        if let Ok(text) = String::from_utf8(bytes) {
+            let tokens: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            if !tokens.is_empty() {
+                restore_authselect_profile(&tokens)?;
+                let _ = remove_file_pinned(state_path);
+                return Ok(());
+            }
+        }
+    }
+
+    let active_profile = snapshot_authselect_profile()
+        .and_then(|t| t.into_iter().next())
+        .unwrap_or_default();
+    let supported = if active_profile.is_empty() {
+        Vec::new()
+    } else {
+        list_authselect_features(&authselect, &active_profile)
+    };
+
     for feat in ["with-smartcard-required", "with-smartcard"] {
+        if !supported.is_empty() && !supported.iter().any(|f| f == feat) {
+            continue;
+        }
         let out = sanitized_system_command(&authselect)
             .args(["disable-feature", feat])
             .output()?;
@@ -1918,13 +1998,30 @@ fn apply_pam_smartcard_profile(platform: &PlatformInfo, enforcement: PamEnforcem
         DistroFamily::Rhel => {
             let authselect = resolve_system_binary(&["/usr/bin/authselect"])?;
             let current = snapshot_authselect_profile();
-            let on_sssd = current
+            let supports_smartcard = current
                 .as_ref()
                 .and_then(|t| t.first())
-                .map(|p| p == "sssd" || p.starts_with("custom/"))
+                .map(|p| {
+                    p == "sssd"
+                        || list_authselect_features(&authselect, p)
+                            .iter()
+                            .any(|f| f == "with-smartcard")
+                })
                 .unwrap_or(false);
 
-            if !on_sssd {
+            if !supports_smartcard {
+                // Persist the original non-SSSD profile (e.g. Fedora Workstation `local`) so
+                // `sentinel host rollback` can restore it cleanly without stranding `sssd`.
+                if let Some(ref cur_tokens) = current {
+                    let state_path = Path::new(PRIOR_AUTHSELECT_STATE_PATH);
+                    if !state_path.exists() {
+                        let _ = write_file_atomic(
+                            state_path,
+                            format!("{}\n", cur_tokens.join(" ")).as_bytes(),
+                            0o600,
+                        );
+                    }
+                }
                 let supported = list_authselect_features(&authselect, "sssd");
                 let merged_features =
                     merge_authselect_sssd_features(current.as_deref(), &supported, enforcement);

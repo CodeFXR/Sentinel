@@ -479,3 +479,64 @@ fn card_pin_change_fails_closed_on_non_tty_stdin() {
         "expected TTY refusal, got: {v}"
     );
 }
+
+#[test]
+fn desktop_autostart_and_os_logon_status_dry_runs_succeed() {
+    let status = Command::new(sentinel_bin())
+        .args(["desktop", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let sv: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(sv["os_logon"]["summary"].is_string());
+    assert!(sv["background_service"]["unit_path"].is_string());
+
+    let enable = Command::new(sentinel_bin())
+        .args([
+            "desktop",
+            "autostart-enable",
+            "--pin-timeout",
+            "60",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(enable.status.success());
+    let ev: serde_json::Value = serde_json::from_slice(&enable.stdout).unwrap();
+    assert_eq!(ev["ok"], true);
+    assert_eq!(ev["dry_run"], true);
+
+    let bad_timeout = Command::new(sentinel_bin())
+        .args([
+            "desktop",
+            "autostart-enable",
+            "--pin-timeout",
+            "99999",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_timeout.status.code(), Some(2));
+
+    let disable = Command::new(sentinel_bin())
+        .args(["desktop", "autostart-disable", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(disable.status.success());
+
+    // Agent policy ceiling validation: --pin-timeout exceeding --max-pin-timeout exits 2.
+    let bad_ceiling = Command::new(sentinel_bin())
+        .args([
+            "agent",
+            "--pin-timeout",
+            "600",
+            "--max-pin-timeout",
+            "300",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_ceiling.status.code(), Some(2));
+}

@@ -138,32 +138,43 @@ impl PinBuffer {
         })
     }
 
+    /// Construct a page-isolated `PinBuffer` from borrowed bytes, failing closed on `mmap` error.
+    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut buf = Self::new_locked_capacity(bytes.len().max(16))?;
+        let copy_len = bytes.len().min(buf.max_len);
+        if copy_len > 0 {
+            // SAFETY: `buf.ptr` is valid for `buf.map_len >= buf.max_len >= copy_len` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.ptr, copy_len);
+            }
+            buf.len = copy_len;
+        }
+        Ok(buf)
+    }
+
+    /// Clone a `PinBuffer` directly from one `mlock`ed page to another without heap intermediates.
+    pub fn try_clone(&self) -> Result<Self> {
+        if self.ptr.is_null() {
+            return Err(SentinelError::Security(
+                "cannot clone scrubbed PinBuffer".to_string(),
+            ));
+        }
+        Self::try_from_bytes(self.expose_bytes())
+    }
+
     /// Construct a page-isolated `PinBuffer` from owned bytes and immediately zeroize the source `Vec`.
     pub fn from_bytes(mut bytes: Vec<u8>) -> Self {
-        let res = Self::new_locked_capacity(bytes.len().max(16));
+        let res = Self::try_from_bytes(&bytes);
+        bytes.zeroize();
         match res {
-            Ok(mut buf) => {
-                let copy_len = bytes.len().min(buf.max_len);
-                if copy_len > 0 {
-                    // SAFETY: `buf.ptr` is valid for `buf.map_len >= buf.max_len >= copy_len` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.ptr, copy_len);
-                    }
-                    buf.len = copy_len;
-                }
-                bytes.zeroize();
-                buf
-            }
-            Err(_) => {
-                bytes.zeroize();
-                Self {
-                    ptr: std::ptr::null_mut(),
-                    map_len: 0,
-                    len: 0,
-                    max_len: 0,
-                    mlock_active: false,
-                }
-            }
+            Ok(buf) => buf,
+            Err(_) => Self {
+                ptr: std::ptr::null_mut(),
+                map_len: 0,
+                len: 0,
+                max_len: 0,
+                mlock_active: false,
+            },
         }
     }
 
@@ -821,20 +832,14 @@ pub fn verify_root_owned_dir_and_ancestors(dir: &Path, forbidden_mode_mask: u32)
     Ok(())
 }
 
-/// Build a `Command` targeting a resolved system executable with sanitized `PATH`
-/// and stripped dynamic-loader / OpenSSL override environment variables.
+/// Build a `Command` targeting a resolved system executable with a clean `env_clear()`
+/// environment containing ONLY sanitized `PATH` and `LC_ALL=C` (zero inherited loader,
+/// OpenSSL, GIO/GTK, D-Bus, or p11-kit override variables).
 pub fn sanitized_system_command(binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
-    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env_remove("LD_PRELOAD")
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("SSL_CERT_FILE")
-        .env_remove("SSL_CERT_DIR")
-        .env_remove("OPENSSL_CONF")
-        .env_remove("OPENSSL_MODULES")
-        .env_remove("BASH_ENV")
-        .env_remove("ENV")
-        .env_remove("IFS");
+    cmd.env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C");
     cmd
 }
 
