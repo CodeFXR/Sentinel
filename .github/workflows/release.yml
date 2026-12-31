@@ -72,14 +72,15 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Install rpmbuild and stable Rust
+      - name: Install rpmbuild, stable Rust, and build RPMs and portable binaries
+        shell: bash
         run: |
           dnf install -y -q rpm-build gcc tar gzip openssl ca-certificates curl-minimal >/dev/null
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          cargo --version
+          rustc --version
 
-      - name: Build RPMs and portable binaries
-        run: |
           SEMVER="${GITHUB_REF_NAME#v}"
           PKG_VER="${SEMVER//-/\~}"
           PKI_VER="2026.12.29"

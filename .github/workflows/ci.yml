@@ -105,8 +105,11 @@ jobs:
           name: sentinel-ubuntu-amd64
           path: /tmp/sentinel-bin
 
-      - name: Run clean-room headless smoke test
+      - name: Install runtime prerequisite (openssl) and run clean-room headless smoke test
+        shell: bash
         run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends openssl >/dev/null
           chmod 0755 /tmp/sentinel-bin/sentinel
           ./scripts/vm_smoke_test.sh /tmp/sentinel-bin/sentinel "$PWD/pki"
 
@@ -124,13 +127,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install build prerequisites and stable Rust
+      - name: Install build prerequisites, stable Rust, build glibc 2.34 binary, and run smoke test
+        shell: bash
         run: |
           dnf install -y -q gcc openssl ca-certificates curl-minimal >/dev/null
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
-
-      - name: Build glibc 2.34 headless binary and run smoke test
-        run: |
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          cargo --version
+          rustc --version
           cargo build --release --locked -p sentinel-cli
           ./scripts/vm_smoke_test.sh target/release/sentinel "$PWD/pki"
