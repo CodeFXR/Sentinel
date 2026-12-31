@@ -320,6 +320,36 @@ pub fn render_sssd_dropin_merged(
     existing_services: &[String],
     existing_domains: &[String],
 ) -> Result<String> {
+    render_sssd_dropin_merged_with_ifp(opts, platform, existing_services, existing_domains, true)
+}
+
+fn sssd_ifp_responder_installed() -> bool {
+    const CANDIDATES: &[&str] = &[
+        "/usr/libexec/sssd/sssd_ifp",
+        "/usr/lib/x86_64-linux-gnu/sssd/sssd_ifp",
+        "/usr/lib/aarch64-linux-gnu/sssd/sssd_ifp",
+        "/usr/lib/sssd/sssd_ifp",
+    ];
+    CANDIDATES.iter().any(|p| Path::new(p).is_file())
+}
+
+fn sssd_proxy_provider_installed() -> bool {
+    const CANDIDATES: &[&str] = &[
+        "/usr/lib64/sssd/libsss_proxy.so",
+        "/usr/lib/x86_64-linux-gnu/sssd/libsss_proxy.so",
+        "/usr/lib/aarch64-linux-gnu/sssd/libsss_proxy.so",
+        "/usr/lib/sssd/libsss_proxy.so",
+    ];
+    CANDIDATES.iter().any(|p| Path::new(p).is_file())
+}
+
+fn render_sssd_dropin_merged_with_ifp(
+    opts: &HostConfigureOptions,
+    platform: &PlatformInfo,
+    existing_services: &[String],
+    existing_domains: &[String],
+    include_ifp: bool,
+) -> Result<String> {
     let ca_db = validate_clean_ini_path(&opts.sssd_ca_db, "sssd_ca_db")?;
     let cert_verif = format_cert_verification(opts.ocsp_policy, &opts.crl_file)?;
     let timeout = opts.p11_timeout_secs.clamp(5, 120);
@@ -329,9 +359,14 @@ pub fn render_sssd_dropin_merged(
         None => None,
     };
 
-    // Always include `ifp` (InfoPipe) alongside `nss, pam, ssh` so Cockpit TLS client-cert
-    // authentication continues working seamlessly alongside SSSD smart card logon.
-    let merged_services = union_csv(existing_services, &["nss", "pam", "ssh", "ifp"]);
+    // Include `ifp` (InfoPipe) only when `sssd_ifp` (`sssd-dbus`) is installed (or already
+    // present in existing services), preventing SSSD startup failures on Fedora Workstations.
+    let required_services: &[&str] = if include_ifp {
+        &["nss", "pam", "ssh", "ifp"]
+    } else {
+        &["nss", "pam", "ssh"]
+    };
+    let merged_services = union_csv(existing_services, required_services);
 
     let mut out = String::new();
     out.push_str("# Managed by Sentinel (sentinel host configure)\n");
@@ -701,10 +736,33 @@ pub fn configure_host_logon(
         .unwrap_or_else(|| Path::new("/etc/sssd"));
     let (existing_services, existing_domains) =
         collect_existing_sssd_lists(sssd_root, sssd_dropin_path);
-    let dropin_content =
-        render_sssd_dropin_merged(opts, platform, &existing_services, &existing_domains)?;
+    let include_ifp = !apply_host_services || sssd_ifp_responder_installed();
+    let dropin_content = render_sssd_dropin_merged_with_ifp(
+        opts,
+        platform,
+        &existing_services,
+        &existing_domains,
+        include_ifp,
+    )?;
 
     let mut warnings = Vec::new();
+    if opts.mode == HostAuthMode::Local
+        && platform.sssd_local_mode == SssdLocalMode::ShadowutilsProxy
+        && apply_host_services
+        && !sssd_proxy_provider_installed()
+    {
+        if opts.dry_run {
+            warnings.push(
+                "SSSD local proxy provider (libsss_proxy.so) is not installed; install 'sssd-proxy' and 'sssd-tools' before running without --dry-run."
+                    .to_string(),
+            );
+        } else {
+            return Err(SentinelError::InvalidInput(
+                "SSSD local proxy provider (libsss_proxy.so) is not installed; run: sudo dnf install -y sssd-proxy sssd-tools"
+                    .to_string(),
+            ));
+        }
+    }
     if opts.ocsp_policy == OcspPolicy::Disabled {
         warnings.push(
             "OCSP verification is disabled (no_ocsp); use only in isolated labs or pair with a cached CRL file via --ocsp-policy crl-only."
@@ -1808,6 +1866,53 @@ fn disable_rhel_pam_smartcard() -> Result<()> {
     Ok(())
 }
 
+/// Build the `authselect select sssd <features...>` feature list when migrating from a
+/// non-SSSD profile (such as Fedora Workstation's default `local` profile), preserving every
+/// currently enabled feature that `sssd` supports (e.g. `with-fingerprint`, `with-mdns4`,
+/// `with-silent-lastlog`) so workstation capabilities are never silently dropped.
+pub fn merge_authselect_sssd_features(
+    current_tokens: Option<&[String]>,
+    supported_sssd_features: &[String],
+    enforcement: PamEnforcement,
+) -> Vec<String> {
+    let mut features = Vec::new();
+    if let Some(tokens) = current_tokens {
+        for feat in tokens.iter().skip(1) {
+            if feat == "with-smartcard" || feat == "with-smartcard-required" {
+                continue;
+            }
+            if (supported_sssd_features.is_empty()
+                || supported_sssd_features.iter().any(|s| s == feat))
+                && !features.iter().any(|f| f == feat)
+            {
+                features.push(feat.clone());
+            }
+        }
+    }
+    features.push("with-smartcard".to_string());
+    if enforcement == PamEnforcement::Required {
+        features.push("with-smartcard-required".to_string());
+    }
+    features
+}
+
+fn list_authselect_features(authselect: &Path, profile: &str) -> Vec<String> {
+    sanitized_system_command(authselect)
+        .args(["list-features", profile])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn apply_pam_smartcard_profile(platform: &PlatformInfo, enforcement: PamEnforcement) -> Result<()> {
     match platform.family {
         DistroFamily::Rhel => {
@@ -1820,12 +1925,16 @@ fn apply_pam_smartcard_profile(platform: &PlatformInfo, enforcement: PamEnforcem
                 .unwrap_or(false);
 
             if !on_sssd {
-                let mut args = vec!["select", "sssd", "with-smartcard"];
-                if enforcement == PamEnforcement::Required {
-                    args.push("with-smartcard-required");
+                let supported = list_authselect_features(&authselect, "sssd");
+                let merged_features =
+                    merge_authselect_sssd_features(current.as_deref(), &supported, enforcement);
+                let mut cmd = sanitized_system_command(&authselect);
+                cmd.args(["select", "sssd"]);
+                for feat in &merged_features {
+                    cmd.arg(feat);
                 }
-                args.push("--force");
-                let out = sanitized_system_command(&authselect).args(&args).output()?;
+                cmd.arg("--force");
+                let out = cmd.output()?;
                 if !out.status.success() {
                     return Err(SentinelError::Security(format!(
                         "authselect select sssd failed: {}",
@@ -2190,5 +2299,48 @@ mod tests {
         let rep = audit.verify_chain().unwrap();
         assert!(rep.valid, "errors: {:?}", rep.errors);
         assert_eq!(rep.record_count, 6);
+    }
+
+    #[test]
+    fn authselect_local_to_sssd_migration_preserves_workstation_features() {
+        let current = vec![
+            "local".to_string(),
+            "with-silent-lastlog".to_string(),
+            "with-fingerprint".to_string(),
+            "with-mdns4".to_string(),
+            "with-local-only-hypothetical".to_string(),
+        ];
+        let supported = vec![
+            "with-fingerprint".to_string(),
+            "with-mdns4".to_string(),
+            "with-silent-lastlog".to_string(),
+            "with-smartcard".to_string(),
+            "with-smartcard-required".to_string(),
+        ];
+
+        let optional =
+            merge_authselect_sssd_features(Some(&current), &supported, PamEnforcement::Optional);
+        assert_eq!(
+            optional,
+            vec![
+                "with-silent-lastlog",
+                "with-fingerprint",
+                "with-mdns4",
+                "with-smartcard",
+            ]
+        );
+
+        let required =
+            merge_authselect_sssd_features(Some(&current), &supported, PamEnforcement::Required);
+        assert_eq!(
+            required,
+            vec![
+                "with-silent-lastlog",
+                "with-fingerprint",
+                "with-mdns4",
+                "with-smartcard",
+                "with-smartcard-required",
+            ]
+        );
     }
 }
