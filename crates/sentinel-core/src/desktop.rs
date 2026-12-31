@@ -1444,9 +1444,10 @@ pub fn install_user_agent_service(
             targets: vec![unit_path.to_string_lossy().to_string()],
             warnings: Vec::new(),
             message: format!(
-                "dry-run: would install {} (ExecStart={} agent --pin-timeout {} --max-pin-timeout 300 --watch-card) and run systemctl --user enable + restart",
+                "dry-run: would install {} (ExecStart={} agent --pin-timeout {} --max-pin-timeout {} --watch-card) and run systemctl --user enable + restart",
                 unit_path.display(),
                 clean_bin,
+                pin_timeout_secs,
                 pin_timeout_secs
             ),
         });

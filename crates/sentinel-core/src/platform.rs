@@ -183,6 +183,49 @@ impl PathLayout {
             cockpit_conf: PathBuf::from("/etc/cockpit/cockpit.conf"),
         }
     }
+
+    /// Apply explicit CLI `--pki-dir` / `--audit-path` overrides with identical root-owned
+    /// ancestor checks when `uid == 0` (AxL residual #4). Refuses untrusted paths fail-closed.
+    pub fn apply_cli_overrides_for_euid(
+        mut self,
+        uid: u32,
+        cli_pki_dir: Option<&Path>,
+        cli_audit_path: Option<&Path>,
+    ) -> crate::error::Result<Self> {
+        let is_root = uid == 0;
+        if let Some(pki) = cli_pki_dir {
+            if is_root
+                && (!pki.is_absolute()
+                    || crate::security::verify_root_owned_dir_and_ancestors(pki, 0o022).is_err())
+            {
+                return Err(crate::error::SentinelError::Security(format!(
+                    "refusing untrusted --pki-dir '{}' as root (must be absolute with strictly root-owned non-writable ancestors)",
+                    crate::security::sanitize_terminal(&pki.to_string_lossy())
+                )));
+            }
+            self.pki_dir = pki.to_path_buf();
+        }
+        if let Some(audit) = cli_audit_path {
+            if is_root {
+                let parent_ok = audit.is_absolute()
+                    && audit
+                        .parent()
+                        .map(|p| {
+                            crate::security::verify_root_owned_dir_and_ancestors(p, 0o022).is_ok()
+                        })
+                        .unwrap_or(false)
+                    && crate::security::ensure_not_symlink(audit).is_ok();
+                if !parent_ok {
+                    return Err(crate::error::SentinelError::Security(format!(
+                        "refusing untrusted --audit-path '{}' as root (must be absolute non-symlink inside root-owned non-writable ancestors)",
+                        crate::security::sanitize_terminal(&audit.to_string_lossy())
+                    )));
+                }
+            }
+            self.audit_log = audit.to_path_buf();
+        }
+        Ok(self)
+    }
 }
 
 /// Return the effective user ID of the current process.
@@ -451,5 +494,22 @@ mod tests {
         );
         assert_eq!(user_layout.pki_dir, attacker_pki);
         assert_eq!(user_layout.audit_log, attacker_audit);
+
+        // CLI --pki-dir / --audit-path overrides as euid=0 MUST ALSO be refused (AxL residual #4)!
+        assert!(
+            PathLayout::resolve_for_euid(0, None, None)
+                .apply_cli_overrides_for_euid(0, Some(&attacker_pki), None)
+                .is_err()
+        );
+        assert!(
+            PathLayout::resolve_for_euid(0, None, None)
+                .apply_cli_overrides_for_euid(0, None, Some(&attacker_audit))
+                .is_err()
+        );
+        assert!(
+            PathLayout::resolve_for_euid(0, None, None)
+                .apply_cli_overrides_for_euid(0, Some(Path::new("./pki")), None)
+                .is_err()
+        );
     }
 }

@@ -408,6 +408,16 @@ impl ScopedPinCache {
         );
     }
 
+    fn clamp_ttl(&mut self, max_secs: u64) {
+        self.prune_expired();
+        let cap = Instant::now() + Duration::from_secs(max_secs);
+        for entry in self.entries.values_mut() {
+            if entry.expires_at > cap {
+                entry.expires_at = cap;
+            }
+        }
+    }
+
     fn clear_all(&mut self) {
         for (_, mut entry) in self.entries.drain() {
             entry.pin.scrub();
@@ -1144,10 +1154,13 @@ pub struct ZeroTrustAgentHandle {
 
 impl ZeroTrustAgentHandle {
     /// Update the live PIN cache timeout (`0` = strict Zero Trust prompt on every SSH and `sudo`).
+    /// Lowering a nonzero timeout immediately shortens existing cached entries to the new TTL.
     pub fn set_pin_timeout_secs(&self, secs: u64) {
         self.pin_timeout_secs.store(secs, Ordering::SeqCst);
         if secs == 0 {
             self.lock_now();
+        } else if let Ok(mut guard) = self.cached_pins.lock() {
+            guard.clamp_ttl(secs);
         }
     }
 
@@ -1745,8 +1758,19 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
     let _ = writeln!(stdin, "BYE");
     let _ = stdin.flush();
     drop(stdin);
-    if let Some(mut c) = child_guard.0.take() {
-        let _ = c.wait();
+    // Bounded exit wait (max 2s) before ChildKillGuard terminates a hung helper (Codex Low #1).
+    let exit_deadline = Instant::now() + Duration::from_secs(2);
+    if let Some(ref mut c) = child_guard.0 {
+        while Instant::now() < exit_deadline {
+            match c.try_wait() {
+                Ok(Some(_)) => {
+                    child_guard.0 = None;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
     }
     if got_data && !locked_pin.is_empty() {
         Ok(Some(locked_pin))
@@ -1754,6 +1778,58 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
         locked_pin.scrub();
         Ok(None)
     }
+}
+
+/// Format verified hostkey fingerprint, forwarding posture, and auth context identically for
+/// CLI Zenity and `/dev/tty` fallback prompts (AxL residual #1). Unbound callers NEVER render
+/// as a verified local/direct target.
+pub fn format_fallback_pin_prompt(req: &AgentSignPrompt) -> (String, String) {
+    let warn = if req.final_try_warning {
+        " [FINAL PIN ATTEMPT REMAINING]"
+    } else if req.retries_low_warning {
+        " [LOW PIN RETRIES]"
+    } else {
+        ""
+    };
+    let target_clause = match (&req.verified_hostkey_fp, req.target_host.as_deref()) {
+        (Some(fp), Some(h)) if req.is_forwarded => format!(
+            "FORWARDED via verified host {} (unverified hint: {})",
+            sanitize_terminal(fp),
+            sanitize_terminal(h)
+        ),
+        (Some(fp), None) if req.is_forwarded => {
+            format!("FORWARDED via verified host {}", sanitize_terminal(fp))
+        }
+        (Some(fp), Some(h)) => format!(
+            "verified host {} (unverified hint: {})",
+            sanitize_terminal(fp),
+            sanitize_terminal(h)
+        ),
+        (Some(fp), None) => format!("verified host {}", sanitize_terminal(fp)),
+        (None, Some(h)) => format!(
+            "UNVERIFIED CALLER (no OpenSSH session-bind; may be forwarded or local; unverified hint: {})",
+            sanitize_terminal(h)
+        ),
+        (None, None) => {
+            "UNVERIFIED CALLER (no OpenSSH session-bind; may be forwarded or local)".to_string()
+        }
+    };
+    let ctx_suffix = req
+        .auth_context
+        .as_deref()
+        .map(|c| format!(" | {}", sanitize_terminal(c)))
+        .unwrap_or_default();
+    let tty_prompt = format!(
+        "Sentinel Zero Trust CAC PIN [{target_clause}] ({} / {}){ctx_suffix}{warn}: ",
+        sanitize_terminal(&req.key_label),
+        sanitize_terminal(&req.algorithm)
+    );
+    let zenity_body = format!(
+        "Authorize {} signing with {}\nTarget: {target_clause}{ctx_suffix}{warn}\nEnter DoD CAC PIN:",
+        sanitize_terminal(&req.algorithm),
+        sanitize_terminal(&req.key_label)
+    );
+    (tty_prompt, zenity_body)
 }
 
 /// Default CLI PIN prompt: serialized across concurrent connections so prompts never overlap or
@@ -1785,38 +1861,27 @@ pub fn default_cli_pin_prompt() -> PinPromptFn {
         } else {
             ""
         };
-        let host_phrase = match (req.target_host.as_deref(), req.is_forwarded) {
-            (Some(h), true) => format!(" (FORWARDED via {})", sanitize_terminal(h)),
-            (Some(h), false) => format!(" on {}", sanitize_terminal(h)),
-            (None, true) => " (FORWARDED)".to_string(),
-            (None, false) => String::new(),
-        };
-        let prompt_text = format!(
-            "Sentinel Zero Trust CAC PIN{host_phrase} ({} / {}){warn}: ",
-            sanitize_terminal(&req.key_label),
-            sanitize_terminal(&req.algorithm)
-        );
+        let (prompt_text, zenity_body) = format_fallback_pin_prompt(req);
 
         if (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some())
             && let Ok(zenity) = resolve_system_binary(&["/usr/bin/zenity"])
         {
             let title = format!("Sentinel{warn}");
-            let body = format!(
-                "Enter your DoD CAC PIN to authorize{} {} signing with {}:",
-                host_phrase,
-                sanitize_terminal(&req.algorithm),
-                sanitize_terminal(&req.key_label)
-            );
             let mut cmd = Command::new(&zenity);
-            cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
-                "--entry",
-                "--hide-text",
-                "--no-markup",
-                "--title",
-                &title,
-                "--text",
-                &body,
-            ]);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .args([
+                    "--entry",
+                    "--hide-text",
+                    "--no-markup",
+                    "--title",
+                    &title,
+                    "--text",
+                    &zenity_body,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
             for key in [
                 "WAYLAND_DISPLAY",
                 "DISPLAY",
@@ -1831,9 +1896,24 @@ pub fn default_cli_pin_prompt() -> PinPromptFn {
                     cmd.env(key, val);
                 }
             }
-            let out = cmd.output()?;
-            let mut raw = out.stdout;
-            if !out.status.success() {
+            let mut child = cmd.spawn()?;
+            let deadline = Instant::now() + PIN_PROMPT_TIMEOUT;
+            let status = loop {
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let mut raw = Vec::new();
+            if let Some(stdout) = child.stdout.take() {
+                let _ = stdout.take(256).read_to_end(&mut raw);
+            }
+            if !status.success() {
                 zeroize_vec_full(&mut raw);
                 return Ok(None);
             }
@@ -2006,20 +2086,28 @@ fn handle_agent_connection(
 ) {
     let peer_target_hint = resolve_peer_ssh_target(peer_pid);
     let mut verified_bind: Option<VerifiedSessionBind> = None;
+    let mut saw_sign_request = false;
+    let mut seen_session_ids: Vec<Vec<u8>> = Vec::new();
+    let mut failed_unlocks = 0u32;
 
     while !stop.load(Ordering::SeqCst) {
-        let Ok((msg_type, payload)) =
+        let Ok((msg_type, mut payload)) =
             read_agent_message_with_deadline(&mut stream, stop, AGENT_FRAME_DEADLINE)
         else {
             break;
         };
         if stop.load(Ordering::SeqCst) {
+            zeroize_vec_full(&mut payload);
             break;
         }
         let is_locked = lock_passphrase_hash
             .lock()
             .map(|g| g.is_some())
             .unwrap_or(true);
+        let conn_is_forwarded = verified_bind
+            .as_ref()
+            .map(|b| b.is_forwarding)
+            .unwrap_or(false);
 
         let reply = match msg_type {
             SSH_AGENTC_REQUEST_IDENTITIES => {
@@ -2034,49 +2122,86 @@ fn handle_agent_connection(
                 let mut pos = 0usize;
                 let ext_name = read_ssh_string(&payload, &mut pos).ok();
                 if ext_name == Some(b"session-bind@openssh.com") {
-                    match verify_session_bind_extension(&payload) {
-                        Ok(bind) => {
-                            if let Some(prev) = &mut verified_bind {
-                                if prev.hostkey_sha256 != bind.hostkey_sha256 {
+                    if saw_sign_request && verified_bind.is_none() {
+                        audit.record_outcome_safe(
+                            "agent.session_bind",
+                            AuditPhase::Denied,
+                            &socket_path.to_string_lossy(),
+                            &format!(
+                                "peer_pid={peer_pid} sent late session-bind after signing on unbound connection"
+                            ),
+                        );
+                        vec![SSH_AGENT_EXTENSION_FAILURE]
+                    } else if seen_session_ids.len() >= 4 {
+                        audit.record_outcome_safe(
+                            "agent.session_bind",
+                            AuditPhase::Denied,
+                            &socket_path.to_string_lossy(),
+                            &format!(
+                                "peer_pid={peer_pid} exceeded per-connection session-bind limit"
+                            ),
+                        );
+                        vec![SSH_AGENT_EXTENSION_FAILURE]
+                    } else {
+                        match verify_session_bind_extension(&payload) {
+                            Ok(bind) => {
+                                if seen_session_ids
+                                    .iter()
+                                    .any(|sid| sid.as_slice() == bind.session_id.as_slice())
+                                {
                                     audit.record_outcome_safe(
                                         "agent.session_bind",
                                         AuditPhase::Denied,
                                         &socket_path.to_string_lossy(),
                                         &format!(
-                                            "peer_pid={peer_pid} attempted mid-connection hostkey rebind"
+                                            "peer_pid={peer_pid} sent duplicate session_id in session-bind"
                                         ),
                                     );
                                     vec![SSH_AGENT_EXTENSION_FAILURE]
-                                } else {
-                                    if bind.is_forwarding {
-                                        prev.is_forwarding = true;
+                                } else if let Some(prev) = &mut verified_bind {
+                                    if prev.hostkey_sha256 != bind.hostkey_sha256 {
+                                        audit.record_outcome_safe(
+                                            "agent.session_bind",
+                                            AuditPhase::Denied,
+                                            &socket_path.to_string_lossy(),
+                                            &format!(
+                                                "peer_pid={peer_pid} attempted mid-connection hostkey rebind"
+                                            ),
+                                        );
+                                        vec![SSH_AGENT_EXTENSION_FAILURE]
+                                    } else {
+                                        if bind.is_forwarding {
+                                            prev.is_forwarding = true;
+                                        }
+                                        seen_session_ids.push(bind.session_id);
+                                        vec![SSH_AGENT_SUCCESS]
                                     }
+                                } else {
+                                    audit.record_outcome_safe(
+                                        "agent.session_bind",
+                                        AuditPhase::Completed,
+                                        &socket_path.to_string_lossy(),
+                                        &format!(
+                                            "peer_pid={peer_pid} verified session-bind hostkey={} forwarded={}",
+                                            bind.ssh_fingerprint, bind.is_forwarding
+                                        ),
+                                    );
+                                    seen_session_ids.push(bind.session_id.clone());
+                                    verified_bind = Some(bind);
                                     vec![SSH_AGENT_SUCCESS]
                                 }
-                            } else {
+                            }
+                            Err(reason) => {
                                 audit.record_outcome_safe(
                                     "agent.session_bind",
-                                    AuditPhase::Completed,
+                                    AuditPhase::Denied,
                                     &socket_path.to_string_lossy(),
                                     &format!(
-                                        "peer_pid={peer_pid} verified session-bind hostkey={} forwarded={}",
-                                        bind.ssh_fingerprint, bind.is_forwarding
+                                        "peer_pid={peer_pid} rejected session-bind@openssh.com: {reason}"
                                     ),
                                 );
-                                verified_bind = Some(bind);
-                                vec![SSH_AGENT_SUCCESS]
+                                vec![SSH_AGENT_EXTENSION_FAILURE]
                             }
-                        }
-                        Err(reason) => {
-                            audit.record_outcome_safe(
-                                "agent.session_bind",
-                                AuditPhase::Denied,
-                                &socket_path.to_string_lossy(),
-                                &format!(
-                                    "peer_pid={peer_pid} rejected session-bind@openssh.com: {reason}"
-                                ),
-                            );
-                            vec![SSH_AGENT_EXTENSION_FAILURE]
                         }
                     }
                 } else {
@@ -2084,6 +2209,7 @@ fn handle_agent_connection(
                 }
             }
             SSH_AGENTC_SIGN_REQUEST => {
+                saw_sign_request = true;
                 if is_locked || identities_removed.load(Ordering::SeqCst) {
                     vec![SSH_AGENT_FAILURE]
                 } else {
@@ -2100,13 +2226,22 @@ fn handle_agent_connection(
                         lock_epoch,
                         cached_pins,
                         lock_passphrase_hash,
+                        identities_removed,
                         audit,
                         socket_path,
                     )
                 }
             }
             SSH_AGENTC_LOCK => {
-                if is_locked {
+                let res = if is_locked || conn_is_forwarded {
+                    if conn_is_forwarded {
+                        audit.record_outcome_safe(
+                            "agent.lock",
+                            AuditPhase::Denied,
+                            &socket_path.to_string_lossy(),
+                            &format!("denied SSH_AGENTC_LOCK from forwarded session (peer_pid={peer_pid})"),
+                        );
+                    }
                     vec![SSH_AGENT_FAILURE]
                 } else {
                     let mut pos = 0usize;
@@ -2130,45 +2265,83 @@ fn handle_agent_connection(
                         }
                         Err(_) => vec![SSH_AGENT_FAILURE],
                     }
-                }
+                };
+                zeroize_vec_full(&mut payload);
+                res
             }
             SSH_AGENTC_UNLOCK => {
-                let mut pos = 0usize;
-                match read_ssh_string(&payload, &mut pos).and_then(sha256_bytes) {
-                    Ok(candidate) => {
-                        let unlocked = lock_passphrase_hash
-                            .lock()
-                            .ok()
-                            .and_then(|mut lg| {
-                                let stored = (*lg)?;
-                                if constant_time_eq(&stored, &candidate) {
-                                    *lg = None;
-                                    Some(true)
-                                } else {
-                                    Some(false)
-                                }
-                            })
-                            .unwrap_or(false);
-                        if unlocked {
-                            identities_removed.store(false, Ordering::SeqCst);
-                            audit.record_outcome_safe(
-                                "agent.unlock",
-                                AuditPhase::Completed,
-                                &socket_path.to_string_lossy(),
-                                &format!(
-                                    "peer_pid={peer_pid} unlocked agent via SSH_AGENTC_UNLOCK"
-                                ),
-                            );
-                            vec![SSH_AGENT_SUCCESS]
-                        } else {
-                            vec![SSH_AGENT_FAILURE]
+                let res = if conn_is_forwarded || failed_unlocks >= 5 {
+                    audit.record_outcome_safe(
+                        "agent.unlock",
+                        AuditPhase::Denied,
+                        &socket_path.to_string_lossy(),
+                        &format!(
+                            "denied SSH_AGENTC_UNLOCK (forwarded={conn_is_forwarded}, failed_unlocks={failed_unlocks}, peer_pid={peer_pid})"
+                        ),
+                    );
+                    vec![SSH_AGENT_FAILURE]
+                } else {
+                    let mut pos = 0usize;
+                    match read_ssh_string(&payload, &mut pos).and_then(sha256_bytes) {
+                        Ok(candidate) => {
+                            let unlocked = lock_passphrase_hash
+                                .lock()
+                                .ok()
+                                .and_then(|mut lg| {
+                                    let stored = (*lg)?;
+                                    if constant_time_eq(&stored, &candidate) {
+                                        *lg = None;
+                                        Some(true)
+                                    } else {
+                                        Some(false)
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if unlocked {
+                                failed_unlocks = 0;
+                                // Note (Codex #2): unlock NEVER clears `identities_removed`;
+                                // card re-insertion or explicit `restore_identities` restores them.
+                                audit.record_outcome_safe(
+                                    "agent.unlock",
+                                    AuditPhase::Completed,
+                                    &socket_path.to_string_lossy(),
+                                    &format!(
+                                        "peer_pid={peer_pid} unlocked agent via SSH_AGENTC_UNLOCK"
+                                    ),
+                                );
+                                vec![SSH_AGENT_SUCCESS]
+                            } else {
+                                failed_unlocks = failed_unlocks.saturating_add(1);
+                                std::thread::sleep(Duration::from_millis(250));
+                                audit.record_outcome_safe(
+                                    "agent.unlock",
+                                    AuditPhase::Denied,
+                                    &socket_path.to_string_lossy(),
+                                    &format!(
+                                        "peer_pid={peer_pid} failed SSH_AGENTC_UNLOCK attempt #{failed_unlocks}"
+                                    ),
+                                );
+                                vec![SSH_AGENT_FAILURE]
+                            }
                         }
+                        Err(_) => vec![SSH_AGENT_FAILURE],
                     }
-                    Err(_) => vec![SSH_AGENT_FAILURE],
-                }
+                };
+                zeroize_vec_full(&mut payload);
+                res
             }
             SSH_AGENTC_REMOVE_ALL_IDENTITIES => {
-                if is_locked {
+                if is_locked || conn_is_forwarded {
+                    if conn_is_forwarded {
+                        audit.record_outcome_safe(
+                            "agent.remove_all",
+                            AuditPhase::Denied,
+                            &socket_path.to_string_lossy(),
+                            &format!(
+                                "denied SSH_AGENTC_REMOVE_ALL_IDENTITIES from forwarded session (peer_pid={peer_pid})"
+                            ),
+                        );
+                    }
                     vec![SSH_AGENT_FAILURE]
                 } else {
                     lock_epoch.fetch_add(1, Ordering::SeqCst);
@@ -2732,6 +2905,7 @@ fn handle_sign_request(
     lock_epoch: &Arc<AtomicU64>,
     cached_pins: &Arc<Mutex<ScopedPinCache>>,
     lock_passphrase_hash: &Arc<Mutex<Option<[u8; 32]>>>,
+    identities_removed: &Arc<AtomicBool>,
     audit: &AuditSink,
     socket_path: &Path,
 ) -> Vec<u8> {
@@ -2874,21 +3048,23 @@ fn handle_sign_request(
         }
     };
 
-    // Guard against stop/lock occurring while a prompt or cached-PIN clone was in flight.
+    // Guard against stop, lock, or REMOVE_ALL_IDENTITIES occurring while a prompt OR cached-PIN
+    // clone was in flight (Codex Medium #1).
     let agent_locked_now = lock_passphrase_hash
         .lock()
         .map(|g| g.is_some())
         .unwrap_or(true);
     if stop.load(Ordering::SeqCst)
         || agent_locked_now
-        || (from_cache && lock_epoch.load(Ordering::SeqCst) != pre_epoch)
+        || identities_removed.load(Ordering::SeqCst)
+        || lock_epoch.load(Ordering::SeqCst) != pre_epoch
     {
         drop(pin);
         audit.record_outcome_safe(
             "agent.sign",
             AuditPhase::Denied,
             &socket_path.to_string_lossy(),
-            "aborted in-flight sign request because agent stopped or locked",
+            "aborted in-flight sign request because agent stopped, locked, or removed identities",
         );
         return vec![SSH_AGENT_FAILURE];
     }
@@ -3164,9 +3340,9 @@ fn read_agent_message_with_deadline(
     max_frame_dur: Duration,
 ) -> Result<(u8, Vec<u8>)> {
     let mut len_buf = [0u8; 4];
-    // Wait idly for the first header byte up to 30s (checking `stop` every 250ms),
-    // then enforce `max_frame_dur` strictly from the first byte through full body completion.
-    let idle_deadline = Instant::now() + Duration::from_secs(30);
+    // Wait idly for the first header byte up to 5s (limits idle connection slot exhaustion,
+    // Codex Medium #3), then enforce `max_frame_dur` strictly through full body completion.
+    let idle_deadline = Instant::now() + Duration::from_secs(5);
     read_exact_with_deadline(stream, &mut len_buf[..1], stop, idle_deadline)?;
     let frame_deadline = Instant::now() + max_frame_dur;
     read_exact_with_deadline(stream, &mut len_buf[1..], stop, frame_deadline)?;
@@ -3180,7 +3356,9 @@ fn read_agent_message_with_deadline(
     let mut body = vec![0u8; len];
     read_exact_with_deadline(stream, &mut body, stop, frame_deadline)?;
     let msg_type = body[0];
-    Ok((msg_type, body[1..].to_vec()))
+    let payload = body[1..].to_vec();
+    zeroize_vec_full(&mut body);
+    Ok((msg_type, payload))
 }
 
 fn write_agent_message<W: Write>(writer: &mut W, body: &[u8]) -> Result<()> {
@@ -3206,6 +3384,7 @@ enum AgentControlRequest {
     Status,
     SetTimeout { secs: u64 },
     LockNow,
+    RestoreIdentities,
     SetLockOnRemoval { enabled: bool },
     Stop,
 }
@@ -3481,6 +3660,30 @@ fn handle_control_client(
                 )),
             }
         }
+        Ok(AgentControlRequest::RestoreIdentities) => {
+            audit.record_outcome_safe(
+                "agent.control",
+                AuditPhase::Intent,
+                &ctl_path.to_string_lossy(),
+                &format!("peer_pid={peer_pid} restoring removed agent identities"),
+            );
+            agent_handle.reset_removed_identities();
+            audit.record_outcome_safe(
+                "agent.control",
+                AuditPhase::Completed,
+                &ctl_path.to_string_lossy(),
+                &format!("peer_pid={peer_pid} restored agent identities"),
+            );
+            AgentControlResponse {
+                ok: true,
+                message: "restored hardware identities".to_string(),
+                status: Some(snapshot_control_status(
+                    agent_handle,
+                    recent_events,
+                    lock_on_removal,
+                )),
+            }
+        }
         Ok(AgentControlRequest::SetLockOnRemoval { enabled }) => {
             if !enabled && lock_on_removal.load(Ordering::SeqCst) {
                 audit.record_outcome_safe(
@@ -3621,6 +3824,12 @@ pub fn send_agent_set_timeout(control_path: &Path, secs: u64) -> Result<AgentCon
 /// Scrub all cached per-host PINs on an already-running background `sentinel agent`.
 pub fn send_agent_lock_now(control_path: &Path) -> Result<()> {
     let _ = send_control_request(control_path, &AgentControlRequest::LockNow)?;
+    Ok(())
+}
+
+/// Restore hardware identity enumeration on a background agent after `SSH_AGENTC_REMOVE_ALL_IDENTITIES`.
+pub fn send_agent_restore_identities(control_path: &Path) -> Result<()> {
+    let _ = send_control_request(control_path, &AgentControlRequest::RestoreIdentities)?;
     Ok(())
 }
 
@@ -3879,9 +4088,8 @@ mod tests {
 
     #[test]
     fn session_bind_verifies_ed25519_and_rejects_forged_signatures() {
-        let Ok(openssl) = resolve_system_binary(&["/usr/bin/openssl"]) else {
-            return;
-        };
+        let openssl = resolve_system_binary(&["/usr/bin/openssl", "/bin/openssl"])
+            .expect("/usr/bin/openssl must be installed to run session-bind tests");
         let tmp = PrivateTempDir::new("sentinel-sessbind-unit").unwrap();
         let priv_pem = tmp.path().join("ed25519.pem");
         let pub_der = tmp.path().join("ed25519.pub.der");
@@ -4051,11 +4259,69 @@ mod tests {
         let mut valid_ext_msg = vec![SSH_AGENTC_EXTENSION];
         valid_ext_msg.extend_from_slice(&ext_payload);
         assert_eq!(send_recv(&mut c1, &valid_ext_msg), vec![SSH_AGENT_SUCCESS]);
+        // Duplicate session_id on same connection MUST be refused per PROTOCOL.agent.
+        assert_eq!(
+            send_recv(&mut c1, &valid_ext_msg),
+            vec![SSH_AGENT_EXTENSION_FAILURE]
+        );
+        // Forwarded connection MUST be refused SSH_AGENTC_LOCK and SSH_AGENTC_REMOVE_ALL_IDENTITIES (AxL #3)!
+        let mut fwd_lock = vec![SSH_AGENTC_LOCK];
+        write_ssh_string(&mut fwd_lock, b"attacker-lock");
+        assert_eq!(send_recv(&mut c1, &fwd_lock), vec![SSH_AGENT_FAILURE]);
+        assert_eq!(
+            send_recv(&mut c1, &[SSH_AGENTC_REMOVE_ALL_IDENTITIES]),
+            vec![SSH_AGENT_FAILURE]
+        );
         assert_eq!(send_recv(&mut c1, &sign_req)[0], SSH_AGENT_SIGN_RESPONSE);
         assert_eq!(send_recv(&mut c1, &sign_req)[0], SSH_AGENT_SIGN_RESPONSE);
         assert_eq!(prompts.load(Ordering::SeqCst), 1);
         drop(c1);
         let _ = j1.join();
+
+        // Connection 1b: SAME hostkey, direct (is_forwarding = false) MUST NOT reuse forwarded cache!
+        let mut direct_ext = Vec::new();
+        write_ssh_string(&mut direct_ext, b"session-bind@openssh.com");
+        write_ssh_string(&mut direct_ext, &hostkey_blob);
+        write_ssh_string(&mut direct_ext, session_id);
+        write_ssh_string(&mut direct_ext, &sig_blob);
+        direct_ext.push(0u8);
+        let (mut c1b, s1b) = UnixStream::pair().unwrap();
+        let (st1b, sg1b, pr1b, tm1b, ep1b, ca1b, lk1b, rm1b, au1b, sp1b) = (
+            Arc::clone(&stop),
+            Arc::clone(&signer),
+            Arc::clone(&pin_prompt),
+            Arc::clone(&timeout),
+            Arc::clone(&epoch),
+            Arc::clone(&cache),
+            Arc::clone(&lock_hash),
+            Arc::clone(&removed),
+            audit.clone(),
+            sock_path.clone(),
+        );
+        let j1b = std::thread::spawn(move || {
+            handle_agent_connection(
+                s1b,
+                std::process::id() as i32,
+                &st1b,
+                sg1b.as_ref(),
+                &pr1b,
+                &None,
+                &tm1b,
+                &ep1b,
+                &ca1b,
+                &lk1b,
+                &rm1b,
+                &au1b,
+                &sp1b,
+            );
+        });
+        let mut direct_msg = vec![SSH_AGENTC_EXTENSION];
+        direct_msg.extend_from_slice(&direct_ext);
+        assert_eq!(send_recv(&mut c1b, &direct_msg), vec![SSH_AGENT_SUCCESS]);
+        assert_eq!(send_recv(&mut c1b, &sign_req)[0], SSH_AGENT_SIGN_RESPONSE);
+        assert_eq!(prompts.load(Ordering::SeqCst), 2);
+        drop(c1b);
+        let _ = j1b.join();
 
         // Connection 2: forged session-bind -> EXTENSION_FAILURE, sign MUST prompt again (no cache hit)!
         let (mut c2, s2) = UnixStream::pair().unwrap();
@@ -4095,9 +4361,113 @@ mod tests {
             vec![SSH_AGENT_EXTENSION_FAILURE]
         );
         assert_eq!(send_recv(&mut c2, &sign_req)[0], SSH_AGENT_SIGN_RESPONSE);
-        assert_eq!(prompts.load(Ordering::SeqCst), 2);
+        assert_eq!(prompts.load(Ordering::SeqCst), 3);
         drop(c2);
         let _ = j2.join();
+
+        // RSA-2048 rsa-sha2-256 session-bind shape: valid passes, forged fails.
+        let rsa_priv = tmp.path().join("rsa.pem");
+        let rsa_pub_der = tmp.path().join("rsa.pub.der");
+        let rsa_sig = tmp.path().join("rsa.sig");
+        assert!(
+            sanitized_system_command(&openssl)
+                .args([
+                    "genpkey",
+                    "-algorithm",
+                    "RSA",
+                    "-pkeyopt",
+                    "rsa_keygen_bits:2048",
+                    "-out"
+                ])
+                .arg(&rsa_priv)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            sanitized_system_command(&openssl)
+                .args(["pkey", "-in"])
+                .arg(&rsa_priv)
+                .args(["-pubout", "-outform", "DER", "-out"])
+                .arg(&rsa_pub_der)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            sanitized_system_command(&openssl)
+                .args(["dgst", "-sha256", "-sign"])
+                .arg(&rsa_priv)
+                .args(["-out"])
+                .arg(&rsa_sig)
+                .arg(&msg_bin)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Extract (n, e) from RSA SPKI DER using x509_parser's der_parser helper via openssl asn1parse / raw parse.
+        let spki_der = fs::read(&rsa_pub_der).unwrap();
+        let (_, spki) = x509_parser::x509::SubjectPublicKeyInfo::from_der(&spki_der).unwrap();
+        let bitstr = spki.subject_public_key.as_ref();
+        // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+        let mut p = 0usize;
+        assert_eq!(bitstr[p], 0x30);
+        p += 1;
+        let skip_len = |b: &[u8], idx: &mut usize| -> usize {
+            let first = b[*idx] as usize;
+            *idx += 1;
+            if first < 0x80 {
+                first
+            } else {
+                let nb = first & 0x7F;
+                let mut l = 0usize;
+                for _ in 0..nb {
+                    l = (l << 8) | (b[*idx] as usize);
+                    *idx += 1;
+                }
+                l
+            }
+        };
+        let _ = skip_len(bitstr, &mut p);
+        assert_eq!(bitstr[p], 0x02);
+        p += 1;
+        let n_len = skip_len(bitstr, &mut p);
+        let rsa_n = &bitstr[p..p + n_len];
+        p += n_len;
+        assert_eq!(bitstr[p], 0x02);
+        p += 1;
+        let e_len = skip_len(bitstr, &mut p);
+        let rsa_e = &bitstr[p..p + e_len];
+
+        let mut rsa_hostkey = Vec::new();
+        write_ssh_string(&mut rsa_hostkey, b"ssh-rsa");
+        write_ssh_mpint(&mut rsa_hostkey, rsa_e);
+        write_ssh_mpint(&mut rsa_hostkey, rsa_n);
+        let rsa_sig_bytes = fs::read(&rsa_sig).unwrap();
+        let mut rsa_sig_blob = Vec::new();
+        write_ssh_string(&mut rsa_sig_blob, b"rsa-sha2-256");
+        write_ssh_string(&mut rsa_sig_blob, &rsa_sig_bytes);
+
+        let mut rsa_ext = Vec::new();
+        write_ssh_string(&mut rsa_ext, b"session-bind@openssh.com");
+        write_ssh_string(&mut rsa_ext, &rsa_hostkey);
+        write_ssh_string(&mut rsa_ext, session_id);
+        write_ssh_string(&mut rsa_ext, &rsa_sig_blob);
+        rsa_ext.push(0u8);
+        assert!(verify_session_bind_extension(&rsa_ext).is_ok());
+
+        let mut bad_rsa_sig = rsa_sig_bytes;
+        bad_rsa_sig[0] ^= 0x80;
+        let mut bad_rsa_sig_blob = Vec::new();
+        write_ssh_string(&mut bad_rsa_sig_blob, b"rsa-sha2-256");
+        write_ssh_string(&mut bad_rsa_sig_blob, &bad_rsa_sig);
+        let mut bad_rsa_ext = Vec::new();
+        write_ssh_string(&mut bad_rsa_ext, b"session-bind@openssh.com");
+        write_ssh_string(&mut bad_rsa_ext, &rsa_hostkey);
+        write_ssh_string(&mut bad_rsa_ext, session_id);
+        write_ssh_string(&mut bad_rsa_ext, &bad_rsa_sig_blob);
+        bad_rsa_ext.push(0u8);
+        assert!(verify_session_bind_extension(&bad_rsa_ext).is_err());
     }
 
     #[test]
@@ -4246,6 +4616,7 @@ mod tests {
         );
 
         // 4. SSH_AGENTC_REMOVE_ALL_IDENTITIES empties identities and refuses signs.
+        //    Lock + Unlock MUST NOT restore removed identities (Codex #2)!
         assert_eq!(
             send_recv(&mut client, &[SSH_AGENTC_REMOVE_ALL_IDENTITIES]),
             vec![SSH_AGENT_SUCCESS]
@@ -4254,10 +4625,75 @@ mod tests {
         assert_eq!(id_after_rm, vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]);
         assert_eq!(send_recv(&mut client, &sha2_req), vec![SSH_AGENT_FAILURE]);
 
+        assert_eq!(send_recv(&mut client, &lock_req), vec![SSH_AGENT_SUCCESS]);
+        assert_eq!(
+            send_recv(&mut client, &good_unlock),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        let id_after_unlock = send_recv(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(
+            id_after_unlock,
+            vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]
+        );
+        // Only explicit restore (card re-insertion / control restore) brings identities back.
+        removed.store(false, Ordering::SeqCst);
+        let id_restored = send_recv(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(id_restored[0], SSH_AGENT_IDENTITIES_ANSWER);
+        assert_eq!(id_restored[4], 1);
+
         drop(client);
         let _ = jh.join();
 
-        // 5. Slowloris partial frame MUST hit total frame deadline quickly.
+        // 5. Barrier-synchronized proof (Codex #1): REMOVE_ALL_IDENTITIES while a fresh PIN prompt
+        //    is in flight MUST abort signing when the prompt returns!
+        let entered_prompt = Arc::new(std::sync::Barrier::new(2));
+        let release_prompt = Arc::new(std::sync::Barrier::new(2));
+        let b_in = Arc::clone(&entered_prompt);
+        let b_rel = Arc::clone(&release_prompt);
+        let barrier_prompt: PinPromptFn = Arc::new(move |_| {
+            b_in.wait();
+            b_rel.wait();
+            Ok(Some(PinBuffer::from_bytes(b"123456".to_vec())))
+        });
+        let r_stop = Arc::clone(&stop);
+        let r_signer = Arc::clone(&signer);
+        let r_timeout = Arc::clone(&timeout);
+        let r_epoch = Arc::clone(&epoch);
+        let r_cache = Arc::clone(&cache);
+        let r_lock = Arc::clone(&lock_hash);
+        let r_rem = Arc::clone(&removed);
+        let r_audit = audit.clone();
+        let r_path = sock_path.clone();
+        let req_payload = sha2_req[1..].to_vec();
+        let race_thread = std::thread::spawn(move || {
+            handle_sign_request(
+                &req_payload,
+                1,
+                None,
+                None,
+                &r_stop,
+                r_signer.as_ref(),
+                &barrier_prompt,
+                &None,
+                &r_timeout,
+                &r_epoch,
+                &r_cache,
+                &r_lock,
+                &r_rem,
+                &r_audit,
+                &r_path,
+            )
+        });
+        entered_prompt.wait();
+        // Fire REMOVE_ALL_IDENTITIES state mutation while fresh PIN prompt is blocked!
+        epoch.fetch_add(1, Ordering::SeqCst);
+        removed.store(true, Ordering::SeqCst);
+        release_prompt.wait();
+        assert_eq!(race_thread.join().unwrap(), vec![SSH_AGENT_FAILURE]);
+        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 2);
+        removed.store(false, Ordering::SeqCst);
+
+        // 6. Slowloris partial frame MUST hit total frame deadline quickly.
         let (mut slow_client, mut slow_server) = UnixStream::pair().unwrap();
         slow_client
             .write_all(&[0, 0, 0, 50, SSH_AGENTC_SIGN_REQUEST])
@@ -4266,7 +4702,7 @@ mod tests {
             read_agent_message_with_deadline(&mut slow_server, &stop, Duration::from_millis(120));
         assert!(slow_res.is_err());
 
-        // 6. Stop/lock-epoch abort prevents signing even with cached PIN when stopped.
+        // 7. Stop/lock-epoch abort prevents signing even with cached PIN when stopped.
         stop.store(true, Ordering::SeqCst);
         let stopped_reply = handle_sign_request(
             &sha2_req[1..],
@@ -4282,11 +4718,66 @@ mod tests {
             &epoch,
             &cache,
             &lock_hash,
+            &removed,
             &audit,
             &sock_path,
         );
         assert_eq!(stopped_reply, vec![SSH_AGENT_FAILURE]);
         assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fallback_pin_prompts_display_verified_fp_forwarded_and_unverified_caller_honestly() {
+        let verified_fwd = AgentSignPrompt {
+            key_label: "PIV Auth".to_string(),
+            token_label: "PIV_II".to_string(),
+            algorithm: "rsa-sha2-256".to_string(),
+            target_host: Some("prod.example.mil".to_string()),
+            verified_hostkey_fp: Some("SHA256:abc123".to_string()),
+            auth_context: Some("SSH userauth".to_string()),
+            is_forwarded: true,
+            final_try_warning: false,
+            retries_low_warning: false,
+            peer_pid: 100,
+        };
+        let (tty1, zen1) = format_fallback_pin_prompt(&verified_fwd);
+        assert!(tty1.contains("FORWARDED") && tty1.contains("SHA256:abc123"));
+        assert!(zen1.contains("FORWARDED") && zen1.contains("SHA256:abc123"));
+
+        let unbound_spoofed = AgentSignPrompt {
+            key_label: "PIV Auth".to_string(),
+            token_label: "PIV_II".to_string(),
+            algorithm: "rsa-sha2-256".to_string(),
+            target_host: Some("192.168.0.217".to_string()),
+            verified_hostkey_fp: None,
+            auth_context: None,
+            is_forwarded: false,
+            final_try_warning: true,
+            retries_low_warning: false,
+            peer_pid: 101,
+        };
+        let (tty2, zen2) = format_fallback_pin_prompt(&unbound_spoofed);
+        assert!(
+            tty2.contains("UNVERIFIED CALLER") && tty2.contains("unverified hint: 192.168.0.217")
+        );
+        assert!(zen2.contains("UNVERIFIED CALLER") && zen2.contains("FINAL PIN ATTEMPT"));
+        assert!(!tty2.contains(" on 192.168.0.217"));
+
+        // Lowering timeout shortens existing cached TTL immediately.
+        let mut c = ScopedPinCache::default();
+        c.insert(
+            "s::verified:fp::fwd=false".to_string(),
+            PinBuffer::from_bytes(b"123456".to_vec()),
+            Some("fp".to_string()),
+            Instant::now() + Duration::from_secs(300),
+        );
+        c.clamp_ttl(2);
+        let exp = c
+            .entries
+            .get("s::verified:fp::fwd=false")
+            .unwrap()
+            .expires_at;
+        assert!(exp <= Instant::now() + Duration::from_secs(3));
     }
 
     #[test]

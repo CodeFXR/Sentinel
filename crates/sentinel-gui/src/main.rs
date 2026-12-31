@@ -1041,6 +1041,11 @@ fn start_hotplug_watcher(weak: slint::Weak<SentinelApp>, ctrl: Arc<GuiController
     let c_cb = Arc::clone(&ctrl);
     if let Ok(handle) = start_card_watcher(move |ev| match ev {
         CardWatchEvent::Inserted { .. } => {
+            if let Ok(guard) = c_cb.agent_handle.lock() {
+                if let Some(agent) = guard.as_ref() {
+                    agent.reset_removed_identities();
+                }
+            }
             let w_ui = w_cb.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = w_ui.upgrade() {

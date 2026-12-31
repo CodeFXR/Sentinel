@@ -916,23 +916,44 @@ fn check_host_sssd_logon(paths: &PathLayout) -> DiagnosticCheck {
                     )),
                 }
             } else if paths.sssd_crl_file.is_file() {
-                match validate_crl_pem_file(&paths.sssd_crl_file, None) {
+                let verify_ca = paths.sssd_ca_db.is_file().then_some(paths.sssd_ca_db.as_path());
+                match validate_crl_pem_file(&paths.sssd_crl_file, verify_ca) {
                     Ok(crl_sum) => {
                         let exp_str = crl_sum
                             .earliest_next_update_unix
                             .map(|ts| format_unix_rfc3339(ts.max(0) as u64))
                             .unwrap_or_else(|| "unknown".to_string());
+                        let issuers: Vec<&str> = crl_sum
+                            .entries
+                            .iter()
+                            .map(|e| e.issuer.as_str())
+                            .take(4)
+                            .collect();
+                        let sig_note = if verify_ca.is_some() {
+                            "sig=verified"
+                        } else {
+                            "sig=unverified(no ca_db)"
+                        };
                         DiagnosticCheck {
                             id: "host_sssd_logon".to_string(),
                             category: "sssd".to_string(),
-                            status: CheckStatus::Pass,
+                            status: if verify_ca.is_some() {
+                                CheckStatus::Pass
+                            } else {
+                                CheckStatus::Warn
+                            },
                             summary: format!(
-                                "SSSD smart card drop-in present at {} (uid=0, mode={:o}, crl_valid={}, earliest_nextUpdate={exp_str})",
+                                "SSSD drop-in present at {} (uid=0, mode={:o}, crls={}, {sig_note}, earliest_nextUpdate={exp_str}, issuers=[{}])",
                                 paths.sssd_dropin.display(),
                                 mode,
-                                crl_sum.crls_validated
+                                crl_sum.crls_validated,
+                                issuers.join("; ")
                             ),
-                            remediation: None,
+                            remediation: if verify_ca.is_none() {
+                                Some("Deploy SSSD CA DB via 'sudo sentinel trust install --sssd-ca-db' so CRL signatures can be verified.".to_string())
+                            } else {
+                                None
+                            },
                         }
                     }
                     Err(e) => DiagnosticCheck {
@@ -940,7 +961,7 @@ fn check_host_sssd_logon(paths: &PathLayout) -> DiagnosticCheck {
                         category: "sssd".to_string(),
                         status: CheckStatus::Fail,
                         summary: format!(
-                            "SSSD drop-in present, but CRL cache {} is invalid or EXPIRED: {e}",
+                            "SSSD drop-in present, but CRL cache {} is invalid, unsigned, or EXPIRED: {e}",
                             paths.sssd_crl_file.display()
                         ),
                         remediation: Some(

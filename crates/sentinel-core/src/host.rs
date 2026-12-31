@@ -772,9 +772,23 @@ pub fn verify_p11_child_pre_certs(stdout: &str, expected_edipi: Option<&str>) ->
                     ext.value.general_names.iter().any(|gn| match gn {
                         GeneralName::OtherName(_, raw) => {
                             let s = String::from_utf8_lossy(raw);
-                            s.contains(&format!("{edipi}@mil"))
+                            // Strict token match: 10-digit EDIPI followed by optional 6-digit
+                            // agency/POA suffix and `@mil`, not preceded by another ASCII digit.
+                            let needle = edipi.as_bytes();
+                            let bytes = s.as_bytes();
+                            bytes.windows(needle.len()).enumerate().any(|(i, w)| {
+                                if w != needle {
+                                    return false;
+                                }
+                                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+                                let tail = &bytes[i + needle.len()..];
+                                let tail_ok = tail.starts_with(b"@mil")
+                                    || (tail.len() >= 10
+                                        && tail[..6].iter().all(|b| b.is_ascii_digit())
+                                        && tail[6..].starts_with(b"@mil"));
+                                prev_ok && tail_ok
+                            })
                         }
-                        GeneralName::RFC822Name(s) => s.contains(edipi),
                         _ => false,
                     })
                 })
@@ -807,6 +821,83 @@ pub fn verify_p11_child_pre_certs(stdout: &str, expected_edipi: Option<&str>) ->
         }
     }
     Ok(parsed_certs)
+}
+
+/// Verify an AD or IdM domain is actually joined on this host before enforcing `--require-smartcard`
+/// (AxL residual #5): requires BOTH an explicit `[domain/<domain>]` section with `id_provider = ad|ipa`
+/// inside `/etc/sssd/sssd.conf` or `conf.d/` AND a non-empty Kerberos host keytab (`keytab_path`).
+pub fn verify_domain_joined_in_sssd(
+    sssd_root_dir: &Path,
+    domain: &str,
+    keytab_path: &Path,
+) -> Result<()> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let main_conf = sssd_root_dir.join("sssd.conf");
+    if main_conf.is_file() {
+        files.push(main_conf);
+    }
+    if let Ok(rd) = fs::read_dir(sssd_root_dir.join("conf.d")) {
+        let mut dropins: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
+            .collect();
+        dropins.sort();
+        files.extend(dropins);
+    }
+
+    let target_section = format!("[domain/{}]", domain.to_ascii_lowercase());
+    let mut found_section = false;
+    let mut found_provider = false;
+    for f in files {
+        let Ok(bytes) = read_regular_file_fd_bounded(&f, MAX_HOST_CONFIG_BYTES) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let mut in_target = false;
+        for raw in text.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_target = trimmed.to_ascii_lowercase() == target_section;
+                if in_target {
+                    found_section = true;
+                }
+                continue;
+            }
+            if in_target {
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("id_provider")
+                        && matches!(v.trim().to_ascii_lowercase().as_str(), "ad" | "ipa")
+                    {
+                        found_provider = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_section || !found_provider {
+        return Err(SentinelError::Security(format!(
+            "domain '{}' lacks an active [domain/{}] section with id_provider=ad|ipa in {}; join the AD/IdM realm before enforcing --require-smartcard",
+            sanitize_terminal(domain),
+            sanitize_terminal(domain),
+            sssd_root_dir.display()
+        )));
+    }
+
+    match fs::symlink_metadata(keytab_path) {
+        Ok(m) if m.file_type().is_file() && m.len() > 0 => Ok(()),
+        _ => Err(SentinelError::Security(format!(
+            "host Kerberos keytab {} is missing or empty; domain '{}' does not appear joined (run 'realm join' or 'ipa-client-install' before --require-smartcard)",
+            keytab_path.display(),
+            sanitize_terminal(domain)
+        ))),
+    }
 }
 
 /// Verify a local Linux user exists in `/etc/passwd` before enforcing smart-card-required login.
@@ -1080,21 +1171,16 @@ pub fn configure_host_logon(
         }
         if matches!(opts.mode, HostAuthMode::Ad | HostAuthMode::Idm) {
             if let Some(ref dom) = opts.domain {
-                let domain_configured =
-                    existing_domains.iter().any(|d| d.eq_ignore_ascii_case(dom));
-                if !domain_configured {
-                    let msg = format!(
-                        "domain '{}' is not present in existing SSSD domains ({:?}); join the AD/IdM domain before enforcing --require-smartcard",
-                        sanitize_terminal(dom),
-                        existing_domains
-                    );
+                if let Err(err) =
+                    verify_domain_joined_in_sssd(sssd_root, dom, Path::new("/etc/krb5.keytab"))
+                {
                     audit.record_outcome_safe(
                         "host.configure",
                         AuditPhase::Denied,
                         &sssd_dropin_path.to_string_lossy(),
-                        &msg,
+                        &err.to_string(),
                     );
-                    return Err(SentinelError::Security(msg));
+                    return Err(err);
                 }
             }
         }
@@ -1801,15 +1887,75 @@ pub fn enable_cockpit_cac_checked(
     dry_run: bool,
     restart_service: bool,
 ) -> Result<HostActionResult> {
-    if disable_passwords && !dry_run && !accept_lockout_risk {
-        let msg = "refusing Cockpit --disable-passwords without explicit --accept-lockout-risk acknowledgement";
-        audit.record_outcome_safe(
-            "host.cockpit_cac.enable",
-            AuditPhase::Denied,
-            &cockpit_conf_path.to_string_lossy(),
-            msg,
-        );
-        return Err(SentinelError::Security(msg.to_string()));
+    enable_cockpit_cac_with_prereqs(
+        cockpit_conf_path,
+        disable_passwords,
+        accept_lockout_risk,
+        None,
+        None,
+        audit,
+        dry_run,
+        restart_service,
+    )
+}
+
+/// Configure Cockpit CAC, requiring verified SSSD smart-card configuration (`sssd_dropin` +
+/// valid `sssd_ca_db`) AND `--accept-lockout-risk` before allowing `--disable-passwords` (AxL #5).
+#[allow(clippy::too_many_arguments)]
+pub fn enable_cockpit_cac_with_prereqs(
+    cockpit_conf_path: &Path,
+    disable_passwords: bool,
+    accept_lockout_risk: bool,
+    sssd_dropin: Option<&Path>,
+    sssd_ca_db: Option<&Path>,
+    audit: &AuditSink,
+    dry_run: bool,
+    restart_service: bool,
+) -> Result<HostActionResult> {
+    if disable_passwords && !dry_run {
+        if !accept_lockout_risk {
+            let msg = "refusing Cockpit --disable-passwords without explicit --accept-lockout-risk acknowledgement";
+            audit.record_outcome_safe(
+                "host.cockpit_cac.enable",
+                AuditPhase::Denied,
+                &cockpit_conf_path.to_string_lossy(),
+                msg,
+            );
+            return Err(SentinelError::Security(msg.to_string()));
+        }
+        if let Some(dropin) = sssd_dropin {
+            let dropin_ok = read_regular_file_fd_bounded(dropin, MAX_HOST_CONFIG_BYTES)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|t| t.contains("pam_cert_auth = True") && t.contains("ifp"))
+                .unwrap_or(false);
+            if !dropin_ok {
+                let msg = format!(
+                    "refusing Cockpit --disable-passwords: SSSD smart card drop-in {} is missing or does not enable pam_cert_auth + ifp responder (run 'sudo sentinel host configure' first)",
+                    dropin.display()
+                );
+                audit.record_outcome_safe(
+                    "host.cockpit_cac.enable",
+                    AuditPhase::Denied,
+                    &cockpit_conf_path.to_string_lossy(),
+                    &msg,
+                );
+                return Err(SentinelError::Security(msg));
+            }
+        }
+        if let Some(ca_db) = sssd_ca_db {
+            if let Err(err) = validate_sssd_ca_db_file(ca_db) {
+                let msg =
+                    format!("refusing Cockpit --disable-passwords: SSSD CA DB check failed: {err}");
+                audit.record_outcome_safe(
+                    "host.cockpit_cac.enable",
+                    AuditPhase::Denied,
+                    &cockpit_conf_path.to_string_lossy(),
+                    &msg,
+                );
+                return Err(SentinelError::Security(msg));
+            }
+        }
     }
     let mut warnings = Vec::new();
     if disable_passwords {
@@ -3060,6 +3206,12 @@ mod tests {
         assert!(err3.to_string().contains("does not exist"));
 
         // 4. Required + unjoined AD domain MUST refuse.
+        // 4. Required + listed-but-unjoined AD domain MUST refuse (missing [domain/X] + keytab, AxL #5).
+        fs::write(
+            tmp.path().join("sssd/sssd.conf"),
+            b"[sssd]\ndomains = unjoined.example.mil\n",
+        )
+        .unwrap();
         let mut ad_opts = sample_local_opts();
         ad_opts.mode = HostAuthMode::Ad;
         ad_opts.domain = Some("unjoined.example.mil".to_string());
@@ -3068,14 +3220,47 @@ mod tests {
         ad_opts.skip_preflight = true;
         ad_opts.accept_lockout_risk = true;
         let err4 = configure_host_logon(&ad_opts, &rhel9, &dropin, &audit, false).unwrap_err();
+        assert!(err4.to_string().contains("lacks an active [domain/"));
+
+        // Even with [domain/X] + id_provider=ad, missing keytab MUST refuse!
+        fs::write(
+            tmp.path().join("sssd/sssd.conf"),
+            b"[sssd]\ndomains = joined.example.mil\n[domain/joined.example.mil]\nid_provider = ad\n",
+        )
+        .unwrap();
+        let missing_kt = tmp.path().join("no.keytab");
         assert!(
-            err4.to_string()
-                .contains("not present in existing SSSD domains")
+            verify_domain_joined_in_sssd(
+                &tmp.path().join("sssd"),
+                "joined.example.mil",
+                &missing_kt
+            )
+            .is_err()
+        );
+        let real_kt = tmp.path().join("krb5.keytab");
+        fs::write(&real_kt, b"\x05\x02dummy-keytab").unwrap();
+        assert!(
+            verify_domain_joined_in_sssd(&tmp.path().join("sssd"), "joined.example.mil", &real_kt)
+                .is_ok()
         );
 
-        // 5. Cockpit --disable-passwords WITHOUT --accept-lockout-risk MUST refuse.
+        // 5. Cockpit --disable-passwords requires BOTH --accept-lockout-risk AND active SSSD CAC + CA DB!
         let cockpit = tmp.path().join("cockpit.conf");
+        let missing_db = tmp.path().join("missing_ca_db.pem");
         assert!(enable_cockpit_cac_checked(&cockpit, true, false, &audit, false, false).is_err());
+        assert!(
+            enable_cockpit_cac_with_prereqs(
+                &cockpit,
+                true,
+                true,
+                Some(&dropin),
+                Some(&missing_db),
+                &audit,
+                false,
+                false,
+            )
+            .is_err()
+        );
         assert!(enable_cockpit_cac_checked(&cockpit, true, true, &audit, false, false).is_ok());
 
         // 6. p11_child --pre cert verification catches typo'd EDIPI and non-DoD issuer!

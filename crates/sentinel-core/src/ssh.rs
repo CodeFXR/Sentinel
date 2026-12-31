@@ -285,11 +285,10 @@ pub fn init_ssh_client_with_agent(
         }
     } else if remote_sudo {
         // When forwarding ssh-agent for remote CAC sudo, authenticate via the agent-loaded
-        // CAC keys (`ssh-add -s <lib>`). Do NOT set `IdentitiesOnly yes` (which ignores
-        // ssh-agent keys) or duplicate `PKCS11Provider` (which offers all CAC certs twice
-        // and can exceed sshd MaxAuthTries 6).
+        // CAC keys. Prefer `--sentinel-agent` (timeout 0) or `ssh-add -c -h <host> -s <lib>`
+        // with an ssh-askpass helper; never set `IdentitiesOnly yes` alongside agent forwarding.
         dropin.push_str(
-            "    # Scoped strictly to this host; load card via 'ssh-add -s <lib>' (or '-c' with ssh-askpass)\n",
+            "    # Scoped strictly to this host; prefer --sentinel-agent or 'ssh-add -c -h <host> -s <lib>'\n",
         );
         dropin.push_str("    ForwardAgent yes\n");
     } else {
@@ -1621,7 +1620,7 @@ mod tests {
             None,
             &ssh_dir,
             &audit,
-            true,
+            false,
         ) {
             assert!(
                 res_no_agent
@@ -1635,6 +1634,9 @@ mod tests {
                     .iter()
                     .any(|s| s.contains("ssh-add -s "))
             );
+            let conf = fs::read_to_string(ssh_dir.join("config.d/90-sentinel-192.168.0.217.conf"))
+                .unwrap();
+            assert!(!conf.contains("ssh-add -s "));
         }
     }
 }

@@ -12,8 +12,8 @@ use sentinel_core::agent::{
 };
 use sentinel_core::audit::{AuditPhase, AuditSink, AuditVerifyReport};
 use sentinel_core::card::{
-    CardWatchEvent, change_card_pin, export_card_certificates, inspect_card, list_readers,
-    query_pin_status, read_pin_from_tty, start_card_watcher,
+    CardInfoReport, CardWatchEvent, change_card_pin, export_card_certificates, inspect_card,
+    list_readers, query_pin_status, read_pin_from_tty, start_card_watcher,
 };
 use sentinel_core::desktop::{
     DesktopActionResult, configure_browsers_nss, configure_lock_on_removal,
@@ -25,7 +25,8 @@ use sentinel_core::doctor::{CheckStatus, run_doctor};
 use sentinel_core::host::{
     HostActionResult, HostAuthMode, HostConfigureOptions, OcspPolicy, OcspPolicyOptions,
     PamEnforcement, configure_host_logon, configure_polkit_pcsc, disable_cockpit_cac,
-    enable_cockpit_cac_checked, rollback_host_logon, rollback_polkit_pcsc, set_host_ocsp_policy,
+    enable_cockpit_cac_with_prereqs, rollback_host_logon, rollback_polkit_pcsc,
+    set_host_ocsp_policy,
 };
 use sentinel_core::platform::{PathLayout, PlatformInfo, current_euid, detect_platform};
 use sentinel_core::security::constant_time_eq;
@@ -253,15 +254,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn resolve_paths(parsed: &ParsedArgs) -> PathLayout {
-    let mut paths = PathLayout::resolve_default();
-    if let Some(pki) = parsed.val("--pki-dir") {
-        paths.pki_dir = PathBuf::from(pki);
-    }
-    if let Some(audit) = parsed.val("--audit-path") {
-        paths.audit_log = PathBuf::from(audit);
-    }
-    paths
+fn resolve_paths(
+    parsed: &ParsedArgs,
+) -> std::result::Result<PathLayout, sentinel_core::error::SentinelError> {
+    PathLayout::resolve_default().apply_cli_overrides_for_euid(
+        current_euid(),
+        parsed.val("--pki-dir").map(Path::new),
+        parsed.val("--audit-path").map(Path::new),
+    )
 }
 
 fn print_json<T: Serialize>(value: &T) -> ExitCode {
@@ -308,7 +308,10 @@ fn cmd_status(args: &[String], json_output: bool) -> ExitCode {
         Err(e) => return print_usage_error(json_output, &e),
     };
     let platform = detect_platform();
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let pki_bundle_present = paths.pki_dir.join("dod").join("roots").is_dir();
 
     let sink = AuditSink::new(paths.audit_log.clone());
@@ -384,7 +387,10 @@ fn cmd_doctor(args: &[String], json_output: bool) -> ExitCode {
         Ok(p) => p,
         Err(e) => return print_usage_error(json_output, &e),
     };
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let report = run_doctor(&paths);
 
     if json_output {
@@ -449,7 +455,10 @@ fn cmd_audit(args: &[String], json_output: bool) -> ExitCode {
     if !matches!(sub, "status" | "verify") {
         return print_usage_error(json_output, "audit: expected 'status' or 'verify'");
     }
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let sink = AuditSink::new(paths.audit_log);
     let report: AuditVerifyReport = match sink.verify_chain() {
         Ok(r) => r,
@@ -462,7 +471,13 @@ fn cmd_audit(args: &[String], json_output: bool) -> ExitCode {
         println!("Audit Path:    {}", report.path);
         println!(
             "Status:        {}",
-            if report.valid { "VALID" } else { "FAILED" }
+            if report.valid && !report.exists {
+                "EMPTY (no audit log present)"
+            } else if report.valid {
+                "VALID"
+            } else {
+                "FAILED"
+            }
         );
         println!(
             "Records:       {} (last seq: {})",
@@ -602,7 +617,10 @@ fn cmd_trust(args: &[String], json_output: bool) -> ExitCode {
     };
 
     let dry_run = parsed.has("--dry-run") || parsed.has("--plan");
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let profile = parsed.val("--profile").unwrap_or("dod");
     if profile.is_empty()
         || !profile
@@ -866,7 +884,10 @@ fn cmd_card(args: &[String], json_output: bool) -> ExitCode {
     };
 
     let reader = parsed.val("--reader");
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let audit = AuditSink::new(paths.audit_log);
 
     match sub.as_str() {
@@ -896,19 +917,7 @@ fn cmd_card(args: &[String], json_output: bool) -> ExitCode {
             Ok(mut info) => {
                 let show_ids = parsed.has("--show-ids");
                 if !show_ids {
-                    if let Some(ch) = info.chuid.as_mut() {
-                        if let Some(g) = ch.guid.as_mut() {
-                            *g = mask_identifier_tail(g, 4);
-                        }
-                        if let Some(f) = ch.fascn.as_mut() {
-                            f.person_identifier = mask_identifier_tail(&f.person_identifier, 4);
-                        }
-                    }
-                    for c in &mut info.certificates {
-                        if let Some(e) = c.edipi.as_mut() {
-                            *e = mask_identifier_tail(e, 4);
-                        }
-                    }
+                    redact_card_info(&mut info);
                 }
                 if json_output {
                     print_json(&info)
@@ -1152,7 +1161,10 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
     };
 
     let dry_run = parsed.has("--dry-run") || parsed.has("--plan");
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let audit = AuditSink::new(paths.audit_log);
     let mode = match parsed.val("--mode").unwrap_or("sssd") {
         "sssd" => SshKeyMode::Sssd,
@@ -1398,7 +1410,10 @@ fn cmd_host(args: &[String], json_output: bool) -> ExitCode {
 
     let dry_run = parsed.has("--dry-run") || parsed.has("--plan");
     let no_restart = parsed.has("--no-restart");
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let platform = detect_platform();
     let audit = AuditSink::new(paths.audit_log.clone());
 
@@ -1555,10 +1570,12 @@ fn cmd_host(args: &[String], json_output: bool) -> ExitCode {
         "enable-cockpit-cac" => {
             let disable_pw = parsed.has("--disable-passwords");
             let accept_risk = parsed.has("--accept-lockout-risk");
-            match enable_cockpit_cac_checked(
+            match enable_cockpit_cac_with_prereqs(
                 &paths.cockpit_conf,
                 disable_pw,
                 accept_risk,
+                Some(&paths.sssd_dropin),
+                Some(&paths.sssd_ca_db),
                 &audit,
                 dry_run,
                 true,
@@ -1702,7 +1719,10 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
     // cleans up socket files and mlocked PIN state reliably.
     install_agent_termination_handler();
 
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let audit = AuditSink::new(paths.audit_log);
     let cfg = AgentConfig {
         socket_path: socket_path.clone(),
@@ -1756,8 +1776,12 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
         let h_watch = handle.clone();
         let lock_watch = std::sync::Arc::clone(&lock_on_removal);
         let audit_watch = audit.clone();
-        match start_card_watcher(move |ev| {
-            if let CardWatchEvent::Removed { reader } = ev {
+        match start_card_watcher(move |ev| match ev {
+            CardWatchEvent::Inserted { .. } => {
+                // Restore identities cleanly on fresh physical card re-insertion (Codex #2).
+                h_watch.reset_removed_identities();
+            }
+            CardWatchEvent::Removed { reader } => {
                 // Immediately scrub in-memory PIN cache on the hotplug event itself.
                 h_watch.lock_now();
                 // Dispatch audit + desktop session-lock check on a short worker thread
@@ -1928,7 +1952,10 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
     };
 
     let dry_run = parsed.has("--dry-run") || parsed.has("--plan");
-    let paths = resolve_paths(&parsed);
+    let paths = match resolve_paths(&parsed) {
+        Ok(p) => p,
+        Err(e) => return print_error(json_output, &e),
+    };
     let audit = AuditSink::new(paths.audit_log);
     let home_dir = match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         Some(h) => PathBuf::from(h),
@@ -2071,6 +2098,41 @@ fn mask_identifier_tail(val: &str, keep_tail: usize) -> String {
     format!("{}{tail}", "*".repeat(mask_len))
 }
 
+fn mask_upn(raw_upn: &str) -> String {
+    if let Some((local, domain)) = raw_upn.split_once('@') {
+        format!("{}@{domain}", mask_identifier_tail(local, 4))
+    } else {
+        mask_identifier_tail(raw_upn, 4)
+    }
+}
+
+/// Mask EDIPI, FASC-N raw digits, raw UPN (which embeds EDIPI + 6-digit agency/POA), subject DN
+/// EDIPIs, and CHUID GUID across both human and JSON output unless `--show-ids` is passed (AxL #8).
+fn redact_card_info(info: &mut CardInfoReport) {
+    if let Some(ch) = info.chuid.as_mut() {
+        if let Some(g) = ch.guid.as_mut() {
+            *g = mask_identifier_tail(g, 4);
+        }
+        if let Some(f) = ch.fascn.as_mut() {
+            f.person_identifier = mask_identifier_tail(&f.person_identifier, 4);
+            f.raw_digits = mask_identifier_tail(&f.raw_digits, 4);
+        }
+    }
+    for c in &mut info.certificates {
+        if let Some(raw_edipi) = c.edipi.clone() {
+            let masked = mask_identifier_tail(&raw_edipi, 4);
+            c.subject = c.subject.replace(&raw_edipi, &masked);
+            c.edipi = Some(masked);
+        }
+        if let Some(u) = c.upn.as_mut() {
+            let masked_e = mask_identifier_tail(&u.edipi, 4);
+            c.subject = c.subject.replace(&u.edipi, &masked_e);
+            u.edipi = masked_e;
+            u.raw_upn = mask_upn(&u.raw_upn);
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "Sentinel {VERSION} (AGPL-3.0) - DoD CAC/PIV Enterprise Tooling for Linux\n\
@@ -2114,4 +2176,80 @@ fn print_help() {
            -V, --version              Print version\n\
            -h, --help                 Print help"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sentinel_core::card::{CardCertificate, ChuidInfo, DodUpnInfo, FascnInfo};
+
+    #[test]
+    fn redact_card_info_masks_edipi_upn_fascn_subject_and_guid_by_default() {
+        let mut info = CardInfoReport {
+            readers: Vec::new(),
+            selected_reader: Some("Test Reader".to_string()),
+            card_present: true,
+            applet: None,
+            chuid: Some(ChuidInfo {
+                guid: Some("11223344-5566-7788-99aa-bbccddeeff00".to_string()),
+                fascn: Some(FascnInfo {
+                    agency_code: "9700".to_string(),
+                    system_code: "0001".to_string(),
+                    credential_number: "000001".to_string(),
+                    person_identifier: "1234567890".to_string(),
+                    poa_code: '1',
+                    poa_category: "Active Duty".to_string(),
+                    raw_digits: "97000001000001011234567890121001".to_string(),
+                }),
+                expiration_yyyymmdd: Some("20290101".to_string()),
+            }),
+            pin_status: None,
+            certificates: vec![CardCertificate {
+                slot: "9A".to_string(),
+                container_tag: "5FC105".to_string(),
+                label: "PIV Auth".to_string(),
+                subject: "CN=DOE.JOHN.1234567890, OU=PKI, OU=DoD".to_string(),
+                issuer: "CN=DOD ID CA-70, OU=PKI, OU=DoD".to_string(),
+                issuer_cn: "DOD ID CA-70".to_string(),
+                holder_name: "John Doe".to_string(),
+                edipi: Some("1234567890".to_string()),
+                upn: Some(DodUpnInfo {
+                    raw_upn: "1234567890123456@mil".to_string(),
+                    edipi: "1234567890".to_string(),
+                    federal_agency_flag: '1',
+                    agency_code: "2345".to_string(),
+                    poa_code: '6',
+                    poa_category: "Civilian".to_string(),
+                }),
+                serial_hex: "01".to_string(),
+                not_before_utc: "2025-01-01T00:00:00Z".to_string(),
+                not_after_utc: "2028-01-01T00:00:00Z".to_string(),
+                is_valid_now: true,
+                ocsp_urls: Vec::new(),
+                ca_issuers_urls: Vec::new(),
+                raw_der: Vec::new(),
+            }],
+            retired_key_count: 0,
+        };
+        redact_card_info(&mut info);
+        let serialized = serde_json::to_string(&info).unwrap();
+        assert!(
+            !serialized.contains("1234567890"),
+            "raw EDIPI leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("1234567890123456@mil"),
+            "raw UPN leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("11223344-5566"),
+            "raw GUID leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("97000001000001"),
+            "raw FASC-N leaked: {serialized}"
+        );
+        assert!(serialized.contains("******7890"));
+        assert!(serialized.contains("************3456@mil"));
+    }
 }

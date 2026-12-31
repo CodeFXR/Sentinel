@@ -19,10 +19,11 @@
 use crate::audit::{AuditPhase, AuditSink, format_unix_rfc3339};
 use crate::error::{Result, SentinelError};
 use crate::fips::sha256_hex;
-use crate::platform::{DistroFamily, PlatformInfo};
+use crate::platform::{DistroFamily, PlatformInfo, current_euid};
 use crate::security::{
     PrivateTempDir, constant_time_eq, ensure_not_symlink, read_regular_file_fd_bounded,
-    resolve_system_binary, sanitize_terminal, sanitized_system_command, write_file_atomic,
+    resolve_system_binary, sanitize_terminal, sanitized_system_command,
+    verify_root_owned_dir_and_ancestors, write_file_atomic,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -36,10 +37,13 @@ use x509_parser::revocation_list::CertificateRevocationList;
 const MAX_CERT_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_CRL_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_AGGREGATE_CRL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CRL_FILES: usize = 128;
+const MAX_CRL_BLOCKS: usize = 256;
 const MAX_PKCS7_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_WARN_DAYS: i64 = 180;
 const SUPPORTED_MANIFEST_SCHEMA: u32 = 1;
 const SENTINEL_SSSD_CA_DB_MARKER: &str = "# Managed by Sentinel (sentinel trust install)";
+const SENTINEL_TRUST_ANCHOR_MARKER: &str = "# Managed by Sentinel (sentinel trust install)";
 
 /// Compile-time pinned DER SHA-256 digests of the official DISA DoD Root CAs (`pki/dod/manifest.json`).
 /// Prevents an attacker from forging a self-consistent root certificate + manifest pair for the `dod`
@@ -80,13 +84,15 @@ fn is_pinned_dod_root_hash(der_sha256_hex: &str) -> bool {
         .any(|(_, pinned)| constant_time_eq(lower.as_bytes(), pinned.as_bytes()))
 }
 
-/// Filter DoD intermediates for SSSD smart-card logon (`sssd_auth_ca_db.pem`) strictly to
-/// DoD ID authentication CAs (`DOD ID CA-*`), excluding Email, Software, and DERILITY CAs
-/// so non-logon CAs cannot satisfy host smart-card authentication (AxL P0 #10).
+/// Filter DoD intermediates for SSSD smart-card logon (`sssd_auth_ca_db.pem`) strictly by
+/// parsed X.509 Subject Common Name (NEVER filename!), requiring `DOD ID CA` and rejecting
+/// Email, Software, and DERILITY CA families (AxL residual #2).
 pub fn is_dod_auth_intermediate(cert: &ValidatedCaCert) -> bool {
     let cn_up = cert.cn.to_ascii_uppercase();
-    let fn_up = cert.filename.to_ascii_uppercase();
-    cn_up.contains("DOD ID CA") || fn_up.contains("DOD_ID_CA") || fn_up.contains("DOD ID CA")
+    if cn_up.contains("EMAIL") || cn_up.contains("SW CA") || cn_up.contains("DERILITY") {
+        return false;
+    }
+    cn_up.starts_with("DOD ID CA-") || cn_up.contains("DOD ID CA ")
 }
 
 /// Machine-readable metadata for a packaged PKI bundle (`pki/dod/manifest.json`).
@@ -304,11 +310,23 @@ pub fn parse_ca_certs_from_bytes(
             )));
         }
 
-        // Enforce KeyUsage(keyCertSign) whenever a KeyUsage extension is present (RFC 5280 §4.2.1.3).
-        if let Ok(Some(ku)) = cert.key_usage() {
-            if !ku.value.key_cert_sign() {
+        // Fail-closed KeyUsage(keyCertSign) enforcement (RFC 5280 §4.2.1.3, Codex Low #4 + AxL P1):
+        // reject malformed/duplicate KeyUsage extensions, absent KeyUsage on CAs, and CAs without keyCertSign.
+        match cert.key_usage() {
+            Ok(Some(ku)) if ku.value.key_cert_sign() => {}
+            Ok(Some(_)) => {
                 return Err(SentinelError::Security(format!(
                     "CA certificate in {clean_filename} lacks KeyUsage(keyCertSign)"
+                )));
+            }
+            Ok(None) => {
+                return Err(SentinelError::Security(format!(
+                    "CA certificate in {clean_filename} is missing required KeyUsage(keyCertSign) extension"
+                )));
+            }
+            Err(e) => {
+                return Err(SentinelError::Security(format!(
+                    "CA certificate in {clean_filename} has malformed or duplicate KeyUsage extension: {e}"
                 )));
             }
         }
@@ -833,17 +851,24 @@ pub fn install_system_trust(
     }
 
     // Scope SSSD CA DB strictly to DoD ID authentication intermediates for the DoD profile
-    // (excludes DOD EMAIL CA, DOD SW CA, and DOD DERILITY CA).
+    // (excludes DOD EMAIL CA, DOD SW CA, and DOD DERILITY CA). Fail CLOSED if zero ID
+    // intermediates match when deploying `--sssd-ca-db` (never fall back to all intermediates, AxL #2).
     let sssd_intermediates: Vec<&ValidatedCaCert> = if !is_custom_profile {
         let filtered: Vec<&ValidatedCaCert> = intermediates
             .iter()
             .filter(|i| is_dod_auth_intermediate(i))
             .collect();
-        if filtered.is_empty() {
-            intermediates.iter().collect()
-        } else {
-            filtered
+        if sssd_ca_db_path.is_some() && filtered.is_empty() {
+            let msg = "refusing SSSD CA DB install: zero DoD ID authentication intermediates (DOD ID CA-*) found in bundle";
+            audit.record_outcome_safe(
+                "trust.install",
+                AuditPhase::Denied,
+                &platform.trust_anchor_dir,
+                msg,
+            );
+            return Err(SentinelError::Security(msg.to_string()));
         }
+        filtered
     } else {
         intermediates.iter().collect()
     };
@@ -899,6 +924,22 @@ pub fn install_system_trust(
     let mut prior_files: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let dst_dir = Path::new(&platform.trust_anchor_dir);
     ensure_not_symlink(dst_dir)?;
+    if current_euid() == 0 {
+        if dst_dir.exists() {
+            verify_root_owned_dir_and_ancestors(dst_dir, 0o022)?;
+        } else if let Some(parent) = dst_dir.parent() {
+            if parent.exists() {
+                verify_root_owned_dir_and_ancestors(parent, 0o022)?;
+            }
+        }
+        if let Some(sssd_db) = sssd_ca_db_path {
+            if let Some(parent) = sssd_db.parent() {
+                if parent.exists() {
+                    verify_root_owned_dir_and_ancestors(parent, 0o022)?;
+                }
+            }
+        }
+    }
 
     match platform.family {
         DistroFamily::Rhel | DistroFamily::Other => {
@@ -975,6 +1016,8 @@ pub fn install_system_trust(
         match platform.family {
             DistroFamily::Rhel | DistroFamily::Other => {
                 let mut combined = String::new();
+                combined.push_str(SENTINEL_TRUST_ANCHOR_MARKER);
+                combined.push('\n');
                 for r in &roots {
                     combined.push_str(&format!("# {}\n", r.cn));
                     combined.push_str(&r.canonical_pem);
@@ -1112,7 +1155,21 @@ pub fn rollback_system_trust_with_sssd(
                     )));
                 }
                 if meta.file_type().is_file() {
-                    to_remove.push(p);
+                    let bytes = read_regular_file_fd_bounded(&p, MAX_CERT_FILE_BYTES)?;
+                    let is_managed = bytes
+                        .windows(SENTINEL_TRUST_ANCHOR_MARKER.len())
+                        .any(|w| w == SENTINEL_TRUST_ANCHOR_MARKER.as_bytes())
+                        || bytes
+                            .windows(b"# DoD Root CA".len())
+                            .any(|w| w == b"# DoD Root CA");
+                    if is_managed {
+                        to_remove.push(p);
+                    } else {
+                        warnings.push(format!(
+                            "Preserved {} because it does not carry Sentinel's management header",
+                            p.display()
+                        ));
+                    }
                 }
             }
         }
@@ -1624,7 +1681,7 @@ pub struct CrlEntrySummary {
     pub issuer: String,
     pub this_update_unix: i64,
     pub next_update_unix: i64,
-    pub crl_number: Option<u64>,
+    pub crl_number: Option<String>,
 }
 
 /// Summary returned by `validate_crl_pem_file()` for `host` and `doctor` checks.
@@ -1638,7 +1695,7 @@ pub struct CrlValidationSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CrlHighWaterEntry {
     last_this_update_unix: i64,
-    last_crl_number: Option<u64>,
+    last_crl_number: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1652,25 +1709,53 @@ fn crl_high_water_path(dest_crl_pem: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn extract_crl_number_from_crl(crl: &CertificateRevocationList<'_>) -> Option<u64> {
+/// Compare two canonical lowercase big-endian unsigned hex integers (no leading zeros except `"0"`)
+/// without truncating RFC 5280 CRL numbers > u64::MAX (Codex Low #3).
+fn compare_crl_number_hex(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_trim = a.trim_start_matches('0');
+    let b_trim = b.trim_start_matches('0');
+    a_trim
+        .len()
+        .cmp(&b_trim.len())
+        .then_with(|| a_trim.cmp(b_trim))
+}
+
+fn parse_der_unsigned_integer_hex(der_int: &[u8]) -> Option<String> {
+    if der_int.len() < 3 || der_int[0] != 0x02 {
+        return None;
+    }
+    let len = der_int[1] as usize;
+    // RFC 5280 §5.2.3 bounds CRLNumber to 20 octets (+1 possible 0x00 sign pad).
+    if len == 0 || len > 21 || der_int.len() < 2 + len {
+        return None;
+    }
+    let bytes = &der_int[2..2 + len];
+    if (bytes[0] & 0x80) != 0 {
+        return None;
+    }
+    let stripped = bytes
+        .iter()
+        .position(|&b| b != 0)
+        .map(|i| &bytes[i..])
+        .unwrap_or(&[0u8]);
+    let mut hex = String::with_capacity(stripped.len() * 2);
+    for &b in stripped {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let trimmed = hex.trim_start_matches('0');
+    Some(if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    })
+}
+
+fn extract_crl_number_from_crl(crl: &CertificateRevocationList<'_>) -> Option<String> {
     // RFC 5280 §5.2.3 cRLNumber OID = 2.5.29.20, value is DER-encoded ASN.1 INTEGER.
     for ext in crl.extensions() {
         if ext.oid.to_id_string() == "2.5.29.20" {
-            let v = ext.value;
-            if v.len() >= 3 && v[0] == 0x02 {
-                let len = v[1] as usize;
-                if len > 0 && len <= 9 && v.len() >= 2 + len {
-                    let bytes = &v[2..2 + len];
-                    if (bytes[0] & 0x80) != 0 {
-                        return None;
-                    }
-                    let mut n = 0u64;
-                    for &b in bytes {
-                        n = n.checked_shl(8).unwrap_or(0) | (b as u64);
-                    }
-                    return Some(n);
-                }
-            }
+            return parse_der_unsigned_integer_hex(ext.value);
         }
     }
     None
@@ -1850,10 +1935,24 @@ pub fn install_crl_bundle(
             source_path.display()
         )));
     }
+    if input_files.len() > MAX_CRL_FILES {
+        return Err(SentinelError::Security(format!(
+            "CRL input directory exceeds maximum file limit ({} > {MAX_CRL_FILES})",
+            input_files.len()
+        )));
+    }
 
     let tmp_stage = PrivateTempDir::new("sentinel-crl-verify")?;
+    let mut expected_ca_subjects: Vec<String> = Vec::new();
     let staged_ca: Option<PathBuf> = if let Some(ca_bundle) = verify_ca_bundle {
         let ca_bytes = read_regular_file_fd_bounded(ca_bundle, MAX_CERT_FILE_BYTES)?;
+        if let Ok(ca_certs) = parse_ca_certs_from_bytes("ca_bundle.pem", &ca_bytes, false) {
+            for c in ca_certs {
+                if !c.is_self_signed && !expected_ca_subjects.contains(&c.subject) {
+                    expected_ca_subjects.push(c.subject);
+                }
+            }
+        }
         let staged = tmp_stage.path().join("ca_bundle.pem");
         write_file_atomic(&staged, &ca_bytes, 0o600)?;
         Some(staged)
@@ -1901,6 +2000,18 @@ pub fn install_crl_bundle(
         let der_blocks = extract_all_crl_der_blocks(&raw, file_path)?;
 
         for (block_idx, der) in der_blocks.into_iter().enumerate() {
+            if validated_count >= MAX_CRL_BLOCKS {
+                let msg = format!(
+                    "CRL bundle exceeds maximum CRL block limit ({MAX_CRL_BLOCKS}) to prevent excessive verification spawns"
+                );
+                audit.record_outcome_safe(
+                    "trust.crl_install",
+                    AuditPhase::Denied,
+                    &dest_crl_pem.to_string_lossy(),
+                    &msg,
+                );
+                return Err(SentinelError::Security(msg));
+            }
             let (_, crl) = CertificateRevocationList::from_der(&der).map_err(|e| {
                 SentinelError::InvalidInput(format!(
                     "malformed X.509 CRL block #{} in {}: {e}",
@@ -2028,10 +2139,32 @@ pub fn install_crl_bundle(
                     );
                     return Err(SentinelError::Security(msg));
                 }
-                if let (Some(prev_n), Some(cur_n)) = (prev.last_crl_number, crl_num) {
-                    if cur_n < prev_n {
+                if let (Some(prev_n), Some(cur_n)) = (&prev.last_crl_number, &crl_num) {
+                    if compare_crl_number_hex(cur_n, prev_n) == std::cmp::Ordering::Less {
                         let msg = format!(
-                            "CRL replay/downgrade detected for issuer '{issuer_key}': cRLNumber {cur_n} < previously installed {prev_n}"
+                            "CRL replay/downgrade detected for issuer '{issuer_key}': cRLNumber 0x{cur_n} < previously installed 0x{prev_n}"
+                        );
+                        audit.record_outcome_safe(
+                            "trust.crl_install",
+                            AuditPhase::Denied,
+                            &dest_crl_pem.to_string_lossy(),
+                            &msg,
+                        );
+                        return Err(SentinelError::Security(msg));
+                    }
+                }
+                // Equal thisUpdate MUST carry a strictly newer cRLNumber (reject absent or lower/equal replay, AxL #6).
+                if last_upd == prev.last_this_update_unix {
+                    let strictly_newer = match (&prev.last_crl_number, &crl_num) {
+                        (Some(prev_n), Some(cur_n)) => {
+                            compare_crl_number_hex(cur_n, prev_n) == std::cmp::Ordering::Greater
+                        }
+                        _ => false,
+                    };
+                    if !strictly_newer {
+                        let msg = format!(
+                            "CRL replay detected for issuer '{issuer_key}': equal thisUpdate {} without strictly newer cRLNumber",
+                            format_unix_rfc3339(last_upd.max(0) as u64)
                         );
                         audit.record_outcome_safe(
                             "trust.crl_install",
@@ -2049,8 +2182,15 @@ pub fn install_crl_bundle(
                     if last_upd > e.last_this_update_unix {
                         e.last_this_update_unix = last_upd;
                     }
-                    if let Some(n) = crl_num {
-                        e.last_crl_number = Some(e.last_crl_number.map_or(n, |p| p.max(n)));
+                    if let Some(ref n) = crl_num {
+                        let replace = e
+                            .last_crl_number
+                            .as_deref()
+                            .map(|p| compare_crl_number_hex(n, p) == std::cmp::Ordering::Greater)
+                            .unwrap_or(true);
+                        if replace {
+                            e.last_crl_number = Some(n.clone());
+                        }
                     }
                 })
                 .or_insert(CrlHighWaterEntry {
@@ -2069,6 +2209,15 @@ pub fn install_crl_bundle(
         }
     }
     drop(tmp_stage);
+
+    // Emit loud fail-open warnings for any intermediate issuer in verify_ca_bundle missing a CRL (AxL #6).
+    for expected_issuer in &expected_ca_subjects {
+        if !pending_hw.contains_key(expected_issuer) {
+            warnings.push(format!(
+                "FAIL-OPEN WARNING: CA issuer '{expected_issuer}' in verify-ca bundle has NO CRL in this bundle; SSSD soft_crl will accept certificates from this issuer without revocation coverage."
+            ));
+        }
+    }
 
     let signature_verified = verify_ca_bundle.is_some();
 
@@ -2096,6 +2245,12 @@ pub fn install_crl_bundle(
         ),
     )?;
 
+    let prior_crl = if dest_crl_pem.is_file() {
+        read_regular_file_fd_bounded(dest_crl_pem, MAX_CRL_FILE_BYTES).ok()
+    } else {
+        None
+    };
+
     if let Err(err) = write_file_atomic(dest_crl_pem, combined_pem.as_bytes(), 0o644) {
         audit.record_outcome_safe(
             "trust.crl_install",
@@ -2109,8 +2264,29 @@ pub fn install_crl_bundle(
     for (issuer, entry) in pending_hw {
         hw_state.issuers.insert(issuer, entry);
     }
-    if let Ok(state_json) = serde_json::to_vec_pretty(&hw_state) {
-        let _ = write_file_atomic(&state_path, &state_json, 0o600);
+    let state_json = serde_json::to_vec_pretty(&hw_state).map_err(|e| {
+        SentinelError::Security(format!("failed to serialize CRL anti-replay state: {e}"))
+    })?;
+    // High-water state write failure is FATAL and rolls back the installed CRL (AxL #6).
+    if let Err(err) = write_file_atomic(&state_path, &state_json, 0o600) {
+        match prior_crl {
+            Some(prev) => {
+                let _ = write_file_atomic(dest_crl_pem, &prev, 0o644);
+            }
+            None => {
+                let _ = fs::remove_file(dest_crl_pem);
+            }
+        }
+        audit.record_outcome_safe(
+            "trust.crl_install",
+            AuditPhase::Failed,
+            &state_path.to_string_lossy(),
+            &format!("failed to persist CRL anti-replay state (rolled back CRL): {err}"),
+        );
+        return Err(SentinelError::Security(format!(
+            "failed to persist CRL anti-replay state at {}: {err}",
+            state_path.display()
+        )));
     }
 
     audit.record(
@@ -2514,7 +2690,16 @@ mod tests {
                 .arg(&key_p)
                 .arg("-out")
                 .arg(&crt_p)
-                .args(["-days", "365", "-subj", "/CN=Attacker Root CA"])
+                .args([
+                    "-days",
+                    "365",
+                    "-subj",
+                    "/CN=Attacker Root CA",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign",
+                ])
                 .output()
                 .unwrap()
                 .status
@@ -2605,5 +2790,86 @@ mod tests {
         assert!(rb2.ok);
         assert!(sssd_db.exists());
         assert!(rb2.warnings.iter().any(|w| w.contains("Preserved")));
+    }
+
+    #[test]
+    fn renamed_email_ca_empty_filter_bundle_and_crl_edge_cases_fail_closed() {
+        // 1. Renamed EMAIL CA file pretending to be DOD_ID_CA MUST be rejected by CN filter!
+        let email_renamed = ValidatedCaCert {
+            filename: "DOD_ID_CA-99.crt".to_string(),
+            cn: "DOD EMAIL CA-70".to_string(),
+            subject: "CN=DOD EMAIL CA-70, OU=PKI, OU=DoD".to_string(),
+            issuer: "CN=DoD Root CA 6".to_string(),
+            der_sha256: "00".repeat(32),
+            is_self_signed: false,
+            not_before_unix: 0,
+            not_after_unix: i64::MAX,
+            canonical_pem: String::new(),
+        };
+        assert!(!is_dod_auth_intermediate(&email_renamed));
+        let real_id = ValidatedCaCert {
+            filename: "arbitrary.crt".to_string(),
+            cn: "DOD ID CA-70".to_string(),
+            ..email_renamed.clone()
+        };
+        assert!(is_dod_auth_intermediate(&real_id));
+
+        // 2. Empty-filter DoD bundle (roots only, zero DOD ID CA intermediates) MUST REFUSE --sssd-ca-db!
+        let pki_dod = repo_dod_pki_dir();
+        if pki_dod.is_dir() {
+            let tmp = PrivateTempDir::new("sentinel-empty-id-filter").unwrap();
+            let fake_dod = tmp.path().join("dod");
+            fs::create_dir_all(fake_dod.join("roots")).unwrap();
+            fs::create_dir_all(fake_dod.join("intermediates")).unwrap();
+            fs::copy(
+                pki_dod.join("manifest.json"),
+                fake_dod.join("manifest.json"),
+            )
+            .unwrap();
+            for entry in fs::read_dir(pki_dod.join("roots")).unwrap().flatten() {
+                fs::copy(entry.path(), fake_dod.join("roots").join(entry.file_name())).unwrap();
+            }
+            // Copy ONLY an EMAIL intermediate renamed to DOD_ID_CA-99.crt!
+            let email_src = pki_dod.join("intermediates/DOD_EMAIL_CA-70.crt");
+            if email_src.is_file() {
+                fs::copy(&email_src, fake_dod.join("intermediates/DOD_ID_CA-99.crt")).unwrap();
+            }
+            let mut plat = parse_platform("ID=rocky\nVERSION_ID=\"9.5\"\n", false);
+            plat.trust_anchor_dir = tmp.path().join("anchors").to_string_lossy().to_string();
+            plat.trust_refresh_cmd.clear();
+            let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+            let err = install_system_trust(
+                &fake_dod,
+                &plat,
+                Some(&tmp.path().join("sssd_auth_ca_db.pem")),
+                &audit,
+                false,
+            )
+            .expect_err("zero DOD ID intermediates must fail closed, never fall back to EMAIL CAs");
+            assert!(
+                err.to_string()
+                    .contains("zero DoD ID authentication intermediates")
+            );
+        }
+
+        // 3. Oversized > u64::MAX RFC 5280 CRL numbers compare accurately without truncation (Codex Low #3).
+        let big_lo = [
+            0x02, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+        ];
+        let big_hi = [
+            0x02, 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let small = [0x02, 0x01, 0x06];
+        let h_lo = parse_der_unsigned_integer_hex(&big_lo).unwrap();
+        let h_hi = parse_der_unsigned_integer_hex(&big_hi).unwrap();
+        let h_sm = parse_der_unsigned_integer_hex(&small).unwrap();
+        assert_eq!(
+            compare_crl_number_hex(&h_lo, &h_sm),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_crl_number_hex(&h_hi, &h_lo),
+            std::cmp::Ordering::Greater
+        );
     }
 }
