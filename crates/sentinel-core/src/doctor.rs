@@ -13,16 +13,18 @@
 //! - OpenSSH `sss_ssh_authorizedkeys` and `pam_ssh_agent_auth` remote-sudo readiness
 //! - SSSD `p11_child` readiness and Dread Ledger audit hash-chain integrity
 
-use crate::audit::AuditSink;
-use crate::fips::sha256_openssl_evp;
+use crate::audit::{AuditSink, format_unix_rfc3339};
+use crate::fips::is_openssl_fips_digest_active;
 use crate::host::{find_p11_child_binary, is_cockpit_cac_enabled_in_text};
-use crate::platform::{PathLayout, PlatformInfo, SupportTier, detect_platform};
+use crate::platform::{
+    PathLayout, PlatformInfo, SupportTier, detect_platform, is_fips_enabled_checked,
+};
 use crate::security::{
     read_regular_file_fd_bounded, resolve_system_binary, sanitize_terminal,
     sanitized_system_command, validate_trusted_system_library,
 };
 use crate::ssh::{discover_pkcs11_library, find_pam_rssh_so, find_pam_ssh_agent_auth_so};
-use crate::trust::inspect_pki_bundle;
+use crate::trust::{inspect_pki_bundle, validate_crl_pem_file};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -57,6 +59,7 @@ pub struct DoctorReport {
     pub fail_count: usize,
     pub info_count: usize,
     pub healthy: bool,
+    pub degraded: bool,
     pub checks: Vec<DiagnosticCheck>,
 }
 
@@ -104,6 +107,7 @@ pub fn run_doctor(paths: &PathLayout) -> DoctorReport {
         fail_count,
         info_count,
         healthy: fail_count == 0,
+        degraded: warn_count > 0 || fail_count > 0,
         checks,
     }
 }
@@ -133,15 +137,30 @@ fn check_platform(plat: &PlatformInfo) -> DiagnosticCheck {
     }
 }
 
-fn check_fips(plat: &PlatformInfo) -> DiagnosticCheck {
-    let evp_ok = sha256_openssl_evp(b"abc").is_ok();
-    match (plat.fips_enabled, evp_ok) {
+fn check_fips(_plat: &PlatformInfo) -> DiagnosticCheck {
+    let kernel_fips = match is_fips_enabled_checked() {
+        Ok(v) => v,
+        Err(e) => {
+            return DiagnosticCheck {
+                id: "fips_crypto".to_string(),
+                category: "crypto".to_string(),
+                status: CheckStatus::Fail,
+                summary: format!("Kernel FIPS marker unreadable or malformed (fail-closed): {e}"),
+                remediation: Some(
+                    "Inspect /proc/sys/crypto/fips_enabled permissions and kernel FIPS policy."
+                        .to_string(),
+                ),
+            };
+        }
+    };
+    let fips_fetch_ok = is_openssl_fips_digest_active();
+    match (kernel_fips, fips_fetch_ok) {
         (true, true) => DiagnosticCheck {
             id: "fips_crypto".to_string(),
             category: "crypto".to_string(),
             status: CheckStatus::Pass,
             summary:
-                "Kernel FIPS 140-3 mode ENABLED; OS OpenSSL 3 libcrypto.so.3 FIPS provider verified"
+                "Kernel FIPS 140-3 mode ENABLED; OpenSSL 3 EVP_default_properties_is_fips_enabled=1 and EVP_MD_fetch('fips=yes') verified"
                     .to_string(),
             remediation: None,
         },
@@ -149,10 +168,10 @@ fn check_fips(plat: &PlatformInfo) -> DiagnosticCheck {
             id: "fips_crypto".to_string(),
             category: "crypto".to_string(),
             status: CheckStatus::Fail,
-            summary: "Kernel FIPS 140-3 mode ENABLED, but root-owned OS libcrypto.so.3 FIPS provider failed verification"
+            summary: "Kernel FIPS 140-3 mode ENABLED, but OpenSSL 3 FIPS default properties or EVP_MD_fetch('fips=yes') failed verification"
                 .to_string(),
             remediation: Some(
-                "Verify OpenSSL 3 runtime libraries (openssl-libs / libssl3) and FIPS crypto-policies."
+                "Verify OpenSSL 3 runtime libraries (openssl-libs / libssl3), fips.so provider, and system FIPS crypto-policies."
                     .to_string(),
             ),
         },
@@ -160,7 +179,7 @@ fn check_fips(plat: &PlatformInfo) -> DiagnosticCheck {
             id: "fips_crypto".to_string(),
             category: "crypto".to_string(),
             status: CheckStatus::Info,
-            summary: "Kernel FIPS mode disabled; root-owned OS OpenSSL 3 libcrypto.so.3 EVP available"
+            summary: "Kernel FIPS mode disabled; OpenSSL 3 EVP_MD_fetch('fips=yes') active"
                 .to_string(),
             remediation: None,
         },
@@ -168,12 +187,9 @@ fn check_fips(plat: &PlatformInfo) -> DiagnosticCheck {
             id: "fips_crypto".to_string(),
             category: "crypto".to_string(),
             status: CheckStatus::Info,
-            summary: "Kernel FIPS mode disabled; root-owned OS libcrypto.so.3 not active in current namespace"
+            summary: "Kernel FIPS mode disabled; standard non-FIPS SHA-256 path in use"
                 .to_string(),
-            remediation: Some(
-                "On production FIPS hosts, ensure root-owned openssl-libs / libssl3 is installed under /usr/lib*."
-                    .to_string(),
-            ),
+            remediation: None,
         },
     }
 }
@@ -769,17 +785,56 @@ fn check_scdaemon_conflict() -> DiagnosticCheck {
     }
 }
 
+fn sshd_dropin_has_cac_directives(path: &Path) -> Option<bool> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = read_regular_file_fd_bounded(path, 256 * 1024).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let mut pubkey_yes = false;
+    let mut auth_keys_ok = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split_whitespace().collect();
+        if parts.len() >= 2 && parts[0] == "pubkeyauthentication" && parts[1] == "yes" {
+            pubkey_yes = true;
+        }
+        if parts.len() >= 2
+            && ((parts[0] == "authorizedkeyscommand"
+                && parts[1] == "/usr/bin/sss_ssh_authorizedkeys")
+                || (parts[0] == "authorizedkeysfile"
+                    && parts[1..].contains(&"/etc/ssh/authorized_keys/%u")))
+        {
+            auth_keys_ok = true;
+        }
+    }
+    Some(pubkey_yes && auth_keys_ok)
+}
+
 fn check_ssh_remote_sudo_readiness(paths: &PathLayout) -> DiagnosticCheck {
     let sss_keys = resolve_system_binary(&["/usr/bin/sss_ssh_authorizedkeys"]).is_ok();
     let pam_agent = find_pam_ssh_agent_auth_so().is_some();
     let pam_rssh = find_pam_rssh_so().is_some();
-    let sshd_configured = paths.sshd_dropin.is_file();
+    let sshd_dropin_state = sshd_dropin_has_cac_directives(&paths.sshd_dropin);
+    let sshd_configured = sshd_dropin_state == Some(true);
     let sudo_configured = paths.sudoers_dropin.is_file();
     let pam_sudo_wired = fs::read_to_string("/etc/pam.d/sudo")
         .map(|t| t.contains("pam_ssh_agent_auth.so") || t.contains("pam_rssh.so"))
         .unwrap_or(false);
 
-    let (status, remediation) = if sudo_configured && (!pam_agent && !pam_rssh) {
+    let (status, remediation) = if sshd_dropin_state == Some(false) {
+        (
+            CheckStatus::Warn,
+            Some(format!(
+                "{} exists but is missing required PubkeyAuthentication/AuthorizedKeys directives; re-run 'sudo sentinel ssh init-server'.",
+                paths.sshd_dropin.display()
+            )),
+        )
+    } else if sudo_configured && (!pam_agent && !pam_rssh) {
         (
             CheckStatus::Warn,
             Some(
@@ -804,7 +859,7 @@ fn check_ssh_remote_sudo_readiness(paths: &PathLayout) -> DiagnosticCheck {
         category: "server_ssh".to_string(),
         status,
         summary: format!(
-            "sss_ssh_authorizedkeys={sss_keys}, pam_ssh_agent_auth={pam_agent}, pam_rssh={pam_rssh}, sshd_dropin={sshd_configured}, sudoers_dropin={sudo_configured}, pam_sudo={pam_sudo_wired}"
+            "sss_ssh_authorizedkeys={sss_keys}, pam_ssh_agent_auth={pam_agent}, pam_rssh={pam_rssh}, sshd_dropin_valid={sshd_configured}, sudoers_dropin={sudo_configured}, pam_sudo={pam_sudo_wired}"
         ),
         remediation,
     }
@@ -860,14 +915,47 @@ fn check_host_sssd_logon(paths: &PathLayout) -> DiagnosticCheck {
                         paths.sssd_dropin.display()
                     )),
                 }
+            } else if paths.sssd_crl_file.is_file() {
+                match validate_crl_pem_file(&paths.sssd_crl_file, None) {
+                    Ok(crl_sum) => {
+                        let exp_str = crl_sum
+                            .earliest_next_update_unix
+                            .map(|ts| format_unix_rfc3339(ts.max(0) as u64))
+                            .unwrap_or_else(|| "unknown".to_string());
+                        DiagnosticCheck {
+                            id: "host_sssd_logon".to_string(),
+                            category: "sssd".to_string(),
+                            status: CheckStatus::Pass,
+                            summary: format!(
+                                "SSSD smart card drop-in present at {} (uid=0, mode={:o}, crl_valid={}, earliest_nextUpdate={exp_str})",
+                                paths.sssd_dropin.display(),
+                                mode,
+                                crl_sum.crls_validated
+                            ),
+                            remediation: None,
+                        }
+                    }
+                    Err(e) => DiagnosticCheck {
+                        id: "host_sssd_logon".to_string(),
+                        category: "sssd".to_string(),
+                        status: CheckStatus::Fail,
+                        summary: format!(
+                            "SSSD drop-in present, but CRL cache {} is invalid or EXPIRED: {e}",
+                            paths.sssd_crl_file.display()
+                        ),
+                        remediation: Some(
+                            "Refresh CRL cache with 'sudo sentinel trust crl-install <fresh.crl> --verify-ca /etc/sssd/pki/sssd_auth_ca_db.pem'."
+                                .to_string(),
+                        ),
+                    },
+                }
             } else {
-                let crl_present = paths.sssd_crl_file.is_file();
                 DiagnosticCheck {
                     id: "host_sssd_logon".to_string(),
                     category: "sssd".to_string(),
                     status: CheckStatus::Pass,
                     summary: format!(
-                        "SSSD smart card drop-in present at {} (uid=0, mode={:o}, crl_cache={crl_present})",
+                        "SSSD smart card drop-in present at {} (uid=0, mode={:o}, crl_cache=false)",
                         paths.sssd_dropin.display(),
                         mode
                     ),
@@ -976,6 +1064,19 @@ fn check_sssd_p11_child(paths: &PathLayout) -> DiagnosticCheck {
 fn check_audit_chain(paths: &PathLayout) -> DiagnosticCheck {
     let sink = AuditSink::new(paths.audit_log.clone());
     match sink.verify_chain() {
+        Ok(rep) if rep.valid && !rep.exists => DiagnosticCheck {
+            id: "audit_chain".to_string(),
+            category: "audit".to_string(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "Security audit log does not exist yet or was removed (path={})",
+                sanitize_terminal(&rep.path)
+            ),
+            remediation: Some(
+                "No audit history present yet; if Sentinel actions were previously run, investigate unexpected log deletion."
+                    .to_string(),
+            ),
+        },
         Ok(rep) if rep.valid => DiagnosticCheck {
             id: "audit_chain".to_string(),
             category: "audit".to_string(),
@@ -1066,10 +1167,57 @@ Dec 29 10:00:03 host pcscd[912]: auth.c:146:IsClientAuthorized() Process 4201 (u
             .join("..")
             .join("pki");
         paths.audit_log = tmp.path().join("audit.jsonl");
+        paths.sssd_dropin = tmp.path().join("90-sentinel-cac.conf");
+        paths.sssd_crl_file = tmp.path().join("sssd_auth_crl.pem");
+        paths.sshd_dropin = tmp.path().join("05-sentinel-cac.conf");
+        paths.sudoers_dropin = tmp.path().join("90-sentinel-cac");
+        paths.cockpit_conf = tmp.path().join("cockpit.conf");
+
+        // Record one valid audit entry so audit_chain is Pass.
+        let sink = AuditSink::new(paths.audit_log.clone());
+        sink.record(
+            "test.init",
+            crate::audit::AuditPhase::Completed,
+            "test",
+            "ok",
+        )
+        .unwrap();
+
         let rep = run_doctor(&paths);
         assert!(rep.checks.len() >= 10);
         assert!(rep.checks.iter().any(|c| c.id == "dod_pki_bundle"));
-        assert!(rep.checks.iter().any(|c| c.id == "audit_chain"));
+        let audit_chk = rep.checks.iter().find(|c| c.id == "audit_chain").unwrap();
+        assert_eq!(audit_chk.status, CheckStatus::Pass);
         assert!(rep.healthy, "unexpected fail checks: {:?}", rep.checks);
+    }
+
+    #[test]
+    fn doctor_warns_on_missing_audit_log_and_bogus_sshd_dropin() {
+        let tmp = PrivateTempDir::new("sentinel-doctor-cop").unwrap();
+        let mut paths = PathLayout::resolve_default();
+        paths.pki_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("pki");
+        // 1. Missing audit log MUST report Warn (never Pass!), Copilot #3.
+        paths.audit_log = tmp.path().join("missing-audit.jsonl");
+        let audit_chk = check_audit_chain(&paths);
+        assert_eq!(audit_chk.status, CheckStatus::Warn);
+
+        // 2. Empty/bogus sshd drop-in MUST report Warn (never Pass!), Copilot #4.
+        paths.sshd_dropin = tmp.path().join("05-sentinel-cac.conf");
+        paths.sudoers_dropin = tmp.path().join("no-sudoers");
+        fs::write(&paths.sshd_dropin, b"# empty bogus file\n").unwrap();
+        let ssh_chk = check_ssh_remote_sudo_readiness(&paths);
+        assert_eq!(ssh_chk.status, CheckStatus::Warn);
+
+        // Valid CAC sshd drop-in passes directive inspection.
+        fs::write(
+            &paths.sshd_dropin,
+            b"PubkeyAuthentication yes\nAuthorizedKeysFile /etc/ssh/authorized_keys/%u\n",
+        )
+        .unwrap();
+        let ssh_ok = check_ssh_remote_sudo_readiness(&paths);
+        assert_eq!(ssh_ok.status, CheckStatus::Pass);
     }
 }

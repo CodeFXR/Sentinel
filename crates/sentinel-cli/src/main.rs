@@ -18,13 +18,14 @@ use sentinel_core::card::{
 use sentinel_core::desktop::{
     DesktopActionResult, configure_browsers_nss, configure_lock_on_removal,
     configure_omnissa_horizon, inspect_desktop_status, inspect_lock_on_removal,
-    install_user_agent_service, lock_current_session, remove_user_agent_service,
+    install_user_agent_service, lock_current_session, remove_browsers_nss,
+    remove_user_agent_service,
 };
 use sentinel_core::doctor::{CheckStatus, run_doctor};
 use sentinel_core::host::{
     HostActionResult, HostAuthMode, HostConfigureOptions, OcspPolicy, OcspPolicyOptions,
     PamEnforcement, configure_host_logon, configure_polkit_pcsc, disable_cockpit_cac,
-    enable_cockpit_cac, rollback_host_logon, rollback_polkit_pcsc, set_host_ocsp_policy,
+    enable_cockpit_cac_checked, rollback_host_logon, rollback_polkit_pcsc, set_host_ocsp_policy,
 };
 use sentinel_core::platform::{PathLayout, PlatformInfo, current_euid, detect_platform};
 use sentinel_core::security::constant_time_eq;
@@ -34,7 +35,7 @@ use sentinel_core::ssh::{
 };
 use sentinel_core::trust::{
     import_pkcs7_bundle, inspect_pki_bundle, install_crl_bundle, install_system_trust,
-    rollback_system_trust,
+    rollback_system_trust_with_sssd,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -395,8 +396,15 @@ fn cmd_doctor(args: &[String], json_output: bool) -> ExitCode {
         };
     }
 
+    let posture = if !report.healthy {
+        "FAILING"
+    } else if report.degraded {
+        "DEGRADED"
+    } else {
+        "HEALTHY"
+    };
     println!(
-        "Sentinel Doctor ({}) - pass: {}, warn: {}, fail: {}, info: {}",
+        "Sentinel Doctor ({}) [{posture}] - pass: {}, warn: {}, fail: {}, info: {}",
         report.platform.pretty_name,
         report.pass_count,
         report.warn_count,
@@ -691,28 +699,45 @@ fn cmd_trust(args: &[String], json_output: bool) -> ExitCode {
                 Err(e) => print_error(json_output, &e),
             }
         }
-        "rollback" => match rollback_system_trust(&platform, &audit, dry_run) {
-            Ok(res) => {
-                if json_output {
-                    print_json(&res)
-                } else {
-                    println!("{}", res.message);
-                    ExitCode::SUCCESS
+        "rollback" => {
+            match rollback_system_trust_with_sssd(
+                &platform,
+                Some(&paths.sssd_ca_db),
+                &audit,
+                dry_run,
+            ) {
+                Ok(res) => {
+                    if json_output {
+                        print_json(&res)
+                    } else {
+                        println!("{}", res.message);
+                        for w in &res.warnings {
+                            eprintln!("  WARNING: {w}");
+                        }
+                        ExitCode::SUCCESS
+                    }
                 }
+                Err(e) => print_error(json_output, &e),
             }
-            Err(e) => print_error(json_output, &e),
-        },
+        }
         "import" => {
+            let Some(explicit_profile) = parsed.val("--profile") else {
+                return print_usage_error(
+                    json_output,
+                    "trust import: --profile <custom-name> is required (cannot overwrite the packaged 'dod' profile)",
+                );
+            };
             let Some(bundle_arg) = parsed.positionals.first() else {
                 return print_usage_error(
                     json_output,
                     "trust import: missing path to .p7b or .pem bundle",
                 );
             };
+            let import_dir = paths.pki_dir.join(explicit_profile);
             match import_pkcs7_bundle(
                 Path::new(bundle_arg),
-                &profile_dir,
-                profile,
+                &import_dir,
+                explicit_profile,
                 &audit,
                 dry_run,
             ) {
@@ -807,7 +832,13 @@ fn cmd_card(args: &[String], json_output: bool) -> ExitCode {
 
     let parsed = match sub.as_str() {
         "readers" => parse_args(&rest, &["--json"], &["--pki-dir", "--audit-path"], 0),
-        "info" | "pin-status" => parse_args(
+        "info" => parse_args(
+            &rest,
+            &["--json", "--show-ids"],
+            &["--pki-dir", "--audit-path", "--reader"],
+            0,
+        ),
+        "pin-status" => parse_args(
             &rest,
             &["--json"],
             &["--pki-dir", "--audit-path", "--reader"],
@@ -862,7 +893,23 @@ fn cmd_card(args: &[String], json_output: bool) -> ExitCode {
             Err(e) => print_error(json_output, &e),
         },
         "info" => match inspect_card(reader) {
-            Ok(info) => {
+            Ok(mut info) => {
+                let show_ids = parsed.has("--show-ids");
+                if !show_ids {
+                    if let Some(ch) = info.chuid.as_mut() {
+                        if let Some(g) = ch.guid.as_mut() {
+                            *g = mask_identifier_tail(g, 4);
+                        }
+                        if let Some(f) = ch.fascn.as_mut() {
+                            f.person_identifier = mask_identifier_tail(&f.person_identifier, 4);
+                        }
+                    }
+                    for c in &mut info.certificates {
+                        if let Some(e) = c.edipi.as_mut() {
+                            *e = mask_identifier_tail(e, 4);
+                        }
+                    }
+                }
                 if json_output {
                     print_json(&info)
                 } else {
@@ -887,6 +934,9 @@ fn cmd_card(args: &[String], json_output: bool) -> ExitCode {
                                 f.person_identifier, f.agency_code, f.poa_code, f.poa_category
                             );
                         }
+                    }
+                    if !show_ids {
+                        println!("  (Pass --show-ids to unmask full EDIPI and CHUID GUID)");
                     }
                     if let Some(ps) = &info.pin_status {
                         println!(
@@ -1192,6 +1242,8 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
             }
         }
         "enable-remote-sudo" => {
+            // Default to 0 minutes (DISA STIG V-258084 per-sudo CAC PIN) unless the admin
+            // explicitly opts into a nonzero --sudo-timeout window.
             let sudo_timeout_mins = match parsed.val("--sudo-timeout") {
                 Some(raw) => match raw.parse::<u32>() {
                     Ok(v) if v <= 60 => Some(v),
@@ -1202,7 +1254,7 @@ fn cmd_ssh(args: &[String], json_output: bool) -> ExitCode {
                         );
                     }
                 },
-                None => None,
+                None => Some(0),
             };
             let pam_sudo = Path::new("/etc/pam.d/sudo");
             match enable_remote_sudo_with_options(
@@ -1270,6 +1322,7 @@ fn cmd_host(args: &[String], json_output: bool) -> ExitCode {
                 "--require-smartcard",
                 "--allow-sddm",
                 "--skip-preflight",
+                "--accept-lockout-risk",
                 "--no-restart",
             ],
             &[
@@ -1306,7 +1359,13 @@ fn cmd_host(args: &[String], json_output: bool) -> ExitCode {
         ),
         "enable-cockpit-cac" => parse_args(
             &rest,
-            &["--json", "--dry-run", "--plan", "--disable-passwords"],
+            &[
+                "--json",
+                "--dry-run",
+                "--plan",
+                "--disable-passwords",
+                "--accept-lockout-risk",
+            ],
             &["--pki-dir", "--audit-path"],
             0,
         ),
@@ -1422,6 +1481,7 @@ fn cmd_host(args: &[String], json_output: bool) -> ExitCode {
                 allow_sddm: parsed.has("--allow-sddm"),
                 p11_timeout_secs: timeout,
                 skip_preflight: parsed.has("--skip-preflight"),
+                accept_lockout_risk: parsed.has("--accept-lockout-risk"),
                 no_restart,
                 dry_run,
             };
@@ -1494,7 +1554,15 @@ fn cmd_host(args: &[String], json_output: bool) -> ExitCode {
         }
         "enable-cockpit-cac" => {
             let disable_pw = parsed.has("--disable-passwords");
-            match enable_cockpit_cac(&paths.cockpit_conf, disable_pw, &audit, dry_run, true) {
+            let accept_risk = parsed.has("--accept-lockout-risk");
+            match enable_cockpit_cac_checked(
+                &paths.cockpit_conf,
+                disable_pw,
+                accept_risk,
+                &audit,
+                dry_run,
+                true,
+            ) {
                 Ok(res) => print_host_result(&res, json_output),
                 Err(e) => print_error(json_output, &e),
             }
@@ -1827,7 +1895,7 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
 
     let parsed = match sub.as_str() {
         "status" => parse_args(&rest, &["--json"], &["--pki-dir", "--audit-path"], 0),
-        "browsers" | "omnissa" | "autostart-disable" => parse_args(
+        "browsers" | "remove-browsers" | "omnissa" | "autostart-disable" => parse_args(
             &rest,
             &["--json", "--dry-run", "--plan"],
             &["--pki-dir", "--audit-path"],
@@ -1876,7 +1944,11 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
     // root-owned files inside a non-root user's `$HOME` or talk to root's D-Bus.
     if matches!(
         sub.as_str(),
-        "browsers" | "lock-on-removal" | "autostart-enable" | "autostart-disable"
+        "browsers"
+            | "remove-browsers"
+            | "lock-on-removal"
+            | "autostart-enable"
+            | "autostart-disable"
     ) && current_euid() == 0
     {
         if let Ok(meta) = std::fs::metadata(&home_dir) {
@@ -1937,6 +2009,10 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
                 Err(e) => print_error(json_output, &e),
             }
         }
+        "remove-browsers" => match remove_browsers_nss(&home_dir, &audit, dry_run) {
+            Ok(res) => print_desktop_result(&res, json_output),
+            Err(e) => print_error(json_output, &e),
+        },
         "omnissa" => match configure_omnissa_horizon(&audit, dry_run) {
             Ok(res) => print_desktop_result(&res, json_output),
             Err(e) => print_error(json_output, &e),
@@ -1983,6 +2059,16 @@ fn cmd_desktop(args: &[String], json_output: bool) -> ExitCode {
         },
         _ => ExitCode::from(2),
     }
+}
+
+fn mask_identifier_tail(val: &str, keep_tail: usize) -> String {
+    let chars: Vec<char> = val.chars().collect();
+    if chars.len() <= keep_tail {
+        return "*".repeat(chars.len());
+    }
+    let mask_len = chars.len() - keep_tail;
+    let tail: String = chars[mask_len..].iter().collect();
+    format!("{}{tail}", "*".repeat(mask_len))
 }
 
 fn print_help() {

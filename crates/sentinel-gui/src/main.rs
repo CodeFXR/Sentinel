@@ -563,9 +563,9 @@ fn main() -> Result<(), slint::PlatformError> {
                                     app.set_banner_text(SharedString::from(msg));
                                 }
                                 Err(e) => {
-                                    app.set_banner_tone(SharedString::from("danger"));
+                                    app.set_banner_tone(SharedString::from("warn"));
                                     app.set_banner_text(SharedString::from(format!(
-                                        "Failed to update background agent timer: {e}"
+                                        "Timer ceiling enforced by background agent ({e}). Disable and re-enable Auto-Start with the desired timer to raise the ceiling."
                                     )));
                                 }
                             }
@@ -1064,13 +1064,15 @@ fn start_hotplug_watcher(weak: slint::Weak<SentinelApp>, ctrl: Arc<GuiController
                     }
                 }
             }
-            // Dispatch session lock + audit + UI refresh off the PC/SC watcher thread.
+            // Dispatch external-agent scrub + session lock + audit + UI refresh off the watcher thread.
             let w_bg = w_cb.clone();
             let c_bg = Arc::clone(&c_cb);
             let _ = std::thread::Builder::new()
                 .name("sentinel-gui-card-remove".to_string())
                 .spawn(move || {
-                    if !c_bg.external_agent_attached.load(Ordering::SeqCst) {
+                    if c_bg.external_agent_attached.load(Ordering::SeqCst) {
+                        let _ = send_agent_lock_now(&c_bg.control_path);
+                    } else {
                         let audit = AuditSink::new(c_bg.paths.audit_log.clone());
                         let should_lock = c_bg.lock_on_removal_enabled.load(Ordering::SeqCst)
                             || inspect_lock_on_removal().enabled;
@@ -1353,14 +1355,27 @@ fn refresh_card_sync(weak: slint::Weak<SentinelApp>, ctrl: Arc<GuiController>) {
         // Unconditionally scrub all card PII fields before populating so removing a card
         // or swapping to a card without CHUID/FASC-N never leaves stale identity on screen.
         app.set_holder_name(SharedString::from("Insert DoD CAC"));
+        app.set_reveal_ids(false);
         app.set_edipi_text(SharedString::from("-"));
+        app.set_edipi_masked(SharedString::from("-"));
         app.set_agency_text(SharedString::from("-"));
         app.set_applet_text(SharedString::from("-"));
         app.set_guid_text(SharedString::from("-"));
+        app.set_guid_masked(SharedString::from("-"));
         app.set_retired_key_count(0);
         app.set_certificates(ModelRc::from(Rc::new(
             VecModel::from(Vec::<CertRow>::new()),
         )));
+
+        let mask_tail = |s: &str, keep: usize| -> String {
+            let chars: Vec<char> = s.chars().collect();
+            if chars.len() <= keep {
+                return "*".repeat(chars.len());
+            }
+            let n = chars.len() - keep;
+            let tail: String = chars[n..].iter().collect();
+            format!("{}{tail}", "*".repeat(n))
+        };
 
         if let Some(info) = card_res {
             app.set_reader_count(info.readers.len() as i32);
@@ -1383,19 +1398,23 @@ fn refresh_card_sync(weak: slint::Weak<SentinelApp>, ctrl: Arc<GuiController>) {
             }
 
             if let Some(ch) = info.chuid {
-                app.set_guid_text(SharedString::from(
-                    ch.guid.unwrap_or_else(|| "-".to_string()),
-                ));
+                if let Some(g) = ch.guid {
+                    app.set_guid_masked(SharedString::from(mask_tail(&g, 4)));
+                    app.set_guid_text(SharedString::from(g));
+                }
                 if let Some(f) = ch.fascn {
+                    app.set_edipi_masked(SharedString::from(mask_tail(&f.person_identifier, 4)));
                     app.set_edipi_text(SharedString::from(f.person_identifier));
                     app.set_agency_text(SharedString::from(format!(
                         "{} ({})",
                         f.agency_code, f.poa_category
                     )));
                 } else if let Some(edipi) = info.certificates.iter().find_map(|c| c.edipi.clone()) {
+                    app.set_edipi_masked(SharedString::from(mask_tail(&edipi, 4)));
                     app.set_edipi_text(SharedString::from(edipi));
                 }
             } else if let Some(edipi) = info.certificates.iter().find_map(|c| c.edipi.clone()) {
+                app.set_edipi_masked(SharedString::from(mask_tail(&edipi, 4)));
                 app.set_edipi_text(SharedString::from(edipi));
             }
 

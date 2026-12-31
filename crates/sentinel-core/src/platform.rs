@@ -81,10 +81,41 @@ impl PathLayout {
     ///   last-match-wins and uses `90-sentinel-cac`).
     pub fn resolve_default() -> Self {
         let uid = current_euid();
+        Self::resolve_for_euid(
+            uid,
+            std::env::var_os("SENTINEL_PKI_DIR").map(PathBuf::from),
+            std::env::var_os("SENTINEL_AUDIT_PATH").map(PathBuf::from),
+        )
+    }
+
+    /// Resolve paths for an explicit effective UID and optional environment overrides.
+    ///
+    /// Security invariant (AxL P0 #7): when `uid == 0` (root), `SENTINEL_PKI_DIR` and
+    /// `SENTINEL_AUDIT_PATH` are IGNORED unless the target directory (or parent directory for
+    /// `audit_log`) AND every ancestor up to `/` are strictly root-owned (`uid == 0`),
+    /// non-symlink, and non-group/world-writable (`mode & 0o022 == 0`).
+    pub fn resolve_for_euid(
+        uid: u32,
+        env_pki_dir: Option<PathBuf>,
+        env_audit_path: Option<PathBuf>,
+    ) -> Self {
         let is_root = uid == 0;
 
-        let pki_dir = std::env::var_os("SENTINEL_PKI_DIR")
-            .map(PathBuf::from)
+        let pki_dir = env_pki_dir
+            .filter(|p| {
+                if !is_root {
+                    return true;
+                }
+                let trusted = p.is_absolute()
+                    && crate::security::verify_root_owned_dir_and_ancestors(p, 0o022).is_ok();
+                if !trusted {
+                    eprintln!(
+                        "sentinel: WARNING: ignoring untrusted SENTINEL_PKI_DIR '{}' as root; using /usr/share/sentinel/pki",
+                        crate::security::sanitize_terminal(&p.to_string_lossy())
+                    );
+                }
+                trusted
+            })
             .unwrap_or_else(|| {
                 let sys = PathBuf::from("/usr/share/sentinel/pki");
                 if is_root || sys.is_dir() {
@@ -94,8 +125,27 @@ impl PathLayout {
                 }
             });
 
-        let audit_log = std::env::var_os("SENTINEL_AUDIT_PATH")
-            .map(PathBuf::from)
+        let audit_log = env_audit_path
+            .filter(|p| {
+                if !is_root {
+                    return true;
+                }
+                let trusted = p.is_absolute()
+                    && p.parent()
+                        .map(|parent| {
+                            crate::security::verify_root_owned_dir_and_ancestors(parent, 0o022)
+                                .is_ok()
+                        })
+                        .unwrap_or(false)
+                    && crate::security::ensure_not_symlink(p).is_ok();
+                if !trusted {
+                    eprintln!(
+                        "sentinel: WARNING: ignoring untrusted SENTINEL_AUDIT_PATH '{}' as root; using /var/log/sentinel/security_audit.jsonl",
+                        crate::security::sanitize_terminal(&p.to_string_lossy())
+                    );
+                }
+                trusted
+            })
             .unwrap_or_else(|| {
                 if is_root {
                     PathBuf::from("/var/log/sentinel/security_audit.jsonl")
@@ -361,5 +411,45 @@ mod tests {
         let os = "ID=arch\nPRETTY_NAME=\"Arch Linux\"\n";
         let info = parse_platform(os, false);
         assert_eq!(info.support_tier, SupportTier::Unsupported);
+    }
+
+    #[test]
+    fn root_layout_ignores_untrusted_env_overrides() {
+        let tmp = crate::security::PrivateTempDir::new("sentinel-root-env-test").unwrap();
+        let attacker_pki = tmp.path().join("pki");
+        let attacker_audit = tmp.path().join("audit.jsonl");
+        std::fs::create_dir_all(&attacker_pki).unwrap();
+
+        // As euid=0, user-owned or world-writable temp paths MUST be ignored (AxL P0 #7).
+        let root_layout = PathLayout::resolve_for_euid(
+            0,
+            Some(attacker_pki.clone()),
+            Some(attacker_audit.clone()),
+        );
+        assert_eq!(
+            root_layout.pki_dir,
+            PathBuf::from("/usr/share/sentinel/pki")
+        );
+        assert_eq!(
+            root_layout.audit_log,
+            PathBuf::from("/var/log/sentinel/security_audit.jsonl")
+        );
+
+        // Relative paths are also ignored as root.
+        let rel_layout = PathLayout::resolve_for_euid(
+            0,
+            Some(PathBuf::from("./pki")),
+            Some(PathBuf::from("./audit.jsonl")),
+        );
+        assert_eq!(rel_layout.pki_dir, PathBuf::from("/usr/share/sentinel/pki"));
+
+        // Non-root callers retain env override flexibility for isolated tests/dev.
+        let user_layout = PathLayout::resolve_for_euid(
+            1000,
+            Some(attacker_pki.clone()),
+            Some(attacker_audit.clone()),
+        );
+        assert_eq!(user_layout.pki_dir, attacker_pki);
+        assert_eq!(user_layout.audit_log, attacker_audit);
     }
 }

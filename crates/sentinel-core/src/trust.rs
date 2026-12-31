@@ -39,6 +39,55 @@ const MAX_AGGREGATE_CRL_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PKCS7_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_WARN_DAYS: i64 = 180;
 const SUPPORTED_MANIFEST_SCHEMA: u32 = 1;
+const SENTINEL_SSSD_CA_DB_MARKER: &str = "# Managed by Sentinel (sentinel trust install)";
+
+/// Compile-time pinned DER SHA-256 digests of the official DISA DoD Root CAs (`pki/dod/manifest.json`).
+/// Prevents an attacker from forging a self-consistent root certificate + manifest pair for the `dod`
+/// profile (AxL P0 #7). Intermediates continue to chain dynamically from these pinned roots.
+pub const PINNED_DOD_ROOT_SHA256: &[(&str, &str)] = &[
+    (
+        "DoD Root CA 3",
+        "b107b33f453e5510f68e513110c6f6944bacc263df0137f821c1b3c2f8f863d2",
+    ),
+    (
+        "DoD Root CA 4",
+        "559a5189452b13f8233f0022363c06f26e3c517c1d4b77445035959df3244f74",
+    ),
+    (
+        "DoD Root CA 5",
+        "1f4ede9dc2a241f6521bf518424acd49ebe84420e69daf5bac57af1f8ee294a9",
+    ),
+    (
+        "DoD Root CA 6",
+        "2a5e41aca93df7cc496d2369b7a0a037045d502f1abaaf76975fc07c6660cf93",
+    ),
+];
+
+fn is_dod_profile(profile_dir: &Path, manifest: &PkiManifest) -> bool {
+    manifest.profile.eq_ignore_ascii_case("dod-nipr")
+        || manifest.profile.eq_ignore_ascii_case("dod")
+        || profile_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case("dod"))
+            .unwrap_or(false)
+}
+
+fn is_pinned_dod_root_hash(der_sha256_hex: &str) -> bool {
+    let lower = der_sha256_hex.to_ascii_lowercase();
+    PINNED_DOD_ROOT_SHA256
+        .iter()
+        .any(|(_, pinned)| constant_time_eq(lower.as_bytes(), pinned.as_bytes()))
+}
+
+/// Filter DoD intermediates for SSSD smart-card logon (`sssd_auth_ca_db.pem`) strictly to
+/// DoD ID authentication CAs (`DOD ID CA-*`), excluding Email, Software, and DERILITY CAs
+/// so non-logon CAs cannot satisfy host smart-card authentication (AxL P0 #10).
+pub fn is_dod_auth_intermediate(cert: &ValidatedCaCert) -> bool {
+    let cn_up = cert.cn.to_ascii_uppercase();
+    let fn_up = cert.filename.to_ascii_uppercase();
+    cn_up.contains("DOD ID CA") || fn_up.contains("DOD_ID_CA") || fn_up.contains("DOD ID CA")
+}
 
 /// Machine-readable metadata for a packaged PKI bundle (`pki/dod/manifest.json`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -255,6 +304,15 @@ pub fn parse_ca_certs_from_bytes(
             )));
         }
 
+        // Enforce KeyUsage(keyCertSign) whenever a KeyUsage extension is present (RFC 5280 §4.2.1.3).
+        if let Ok(Some(ku)) = cert.key_usage() {
+            if !ku.value.key_cert_sign() {
+                return Err(SentinelError::Security(format!(
+                    "CA certificate in {clean_filename} lacks KeyUsage(keyCertSign)"
+                )));
+            }
+        }
+
         let is_self_signed = cert.subject() == cert.issuer();
         if require_self_signed && !is_self_signed {
             return Err(SentinelError::Security(format!(
@@ -357,6 +415,13 @@ pub fn inspect_pki_bundle(
                 cert.filename,
                 sanitize_terminal(&expected_hex),
                 cert.der_sha256
+            ));
+            continue;
+        }
+        if is_dod_profile(profile_dir, &manifest) && !is_pinned_dod_root_hash(&cert.der_sha256) {
+            rejected.push(format!(
+                "{}: root DER SHA-256 {} is NOT in Sentinel's compile-time pinned DoD Root CA set",
+                cert.filename, cert.der_sha256
             ));
             continue;
         }
@@ -741,6 +806,19 @@ pub fn install_system_trust(
     }
 
     let mut warnings = Vec::new();
+    let is_custom_profile = !report.profile.eq_ignore_ascii_case("dod-nipr")
+        && !report.profile.eq_ignore_ascii_case("dod");
+    if is_custom_profile {
+        let anchor_summary: Vec<String> = roots
+            .iter()
+            .map(|r| format!("{} (SHA256:{})", r.cn, r.der_sha256))
+            .collect();
+        warnings.push(format!(
+            "Installing CUSTOM (non-DoD) trust anchors from profile '{}': {}",
+            report.profile,
+            anchor_summary.join(", ")
+        ));
+    }
     if !report.expired.is_empty() {
         warnings.push(format!(
             "skipped {} expired CA certificate(s)",
@@ -753,6 +831,22 @@ pub fn install_system_trust(
             report.expiring_soon.len()
         ));
     }
+
+    // Scope SSSD CA DB strictly to DoD ID authentication intermediates for the DoD profile
+    // (excludes DOD EMAIL CA, DOD SW CA, and DOD DERILITY CA).
+    let sssd_intermediates: Vec<&ValidatedCaCert> = if !is_custom_profile {
+        let filtered: Vec<&ValidatedCaCert> = intermediates
+            .iter()
+            .filter(|i| is_dod_auth_intermediate(i))
+            .collect();
+        if filtered.is_empty() {
+            intermediates.iter().collect()
+        } else {
+            filtered
+        }
+    } else {
+        intermediates.iter().collect()
+    };
 
     let mut targets = Vec::new();
     match platform.family {
@@ -787,14 +881,14 @@ pub fn install_system_trust(
             action: "install".to_string(),
             roots_processed: roots.len(),
             intermediates_processed: if sssd_ca_db_path.is_some() {
-                intermediates.len()
+                sssd_intermediates.len()
             } else {
                 0
             },
             target_paths: targets,
             warnings,
             message: format!(
-                "dry-run: would install {} valid DoD root CA(s) into {}",
+                "dry-run: would install {} valid root CA(s) into {}",
                 roots.len(),
                 platform.trust_anchor_dir
             ),
@@ -918,10 +1012,14 @@ pub fn install_system_trust(
 
         if let Some(sssd_db) = sssd_ca_db_path {
             let mut full_chain = String::new();
+            full_chain.push_str(SENTINEL_SSSD_CA_DB_MARKER);
+            full_chain.push('\n');
             for r in &roots {
+                full_chain.push_str(&format!("# {}\n", r.cn));
                 full_chain.push_str(&r.canonical_pem);
             }
-            for i in &intermediates {
+            for i in &sssd_intermediates {
+                full_chain.push_str(&format!("# {}\n", i.cn));
                 full_chain.push_str(&i.canonical_pem);
             }
             write_file_atomic(sssd_db, full_chain.as_bytes(), 0o644)?;
@@ -937,7 +1035,7 @@ pub fn install_system_trust(
                 "trust.install",
                 AuditPhase::Completed,
                 &platform.trust_anchor_dir,
-                &format!("installed {} valid DoD root CA(s)", roots.len()),
+                &format!("installed {} valid root CA(s)", roots.len()),
             )?;
             Ok(TrustActionResult {
                 ok: true,
@@ -945,14 +1043,14 @@ pub fn install_system_trust(
                 action: "install".to_string(),
                 roots_processed: roots.len(),
                 intermediates_processed: if sssd_ca_db_path.is_some() {
-                    intermediates.len()
+                    sssd_intermediates.len()
                 } else {
                     0
                 },
                 target_paths: targets,
                 warnings,
                 message: format!(
-                    "installed {} valid DoD root CA(s) and refreshed system trust store",
+                    "installed {} valid root CA(s) and refreshed system trust store",
                     roots.len()
                 ),
             })
@@ -981,13 +1079,25 @@ pub fn install_system_trust(
     }
 }
 
-/// Remove Sentinel's owned system trust anchor files cleanly (no hash-format mismatch bug).
+/// Remove Sentinel's owned system trust anchor files cleanly (without touching SSSD CA DB).
 pub fn rollback_system_trust(
     platform: &PlatformInfo,
     audit: &AuditSink,
     dry_run: bool,
 ) -> Result<TrustActionResult> {
+    rollback_system_trust_with_sssd(platform, None, audit, dry_run)
+}
+
+/// Remove Sentinel's owned system trust anchor files AND Sentinel-managed `sssd_auth_ca_db.pem`
+/// (only removes SSSD CA DB if it carries Sentinel's `# Managed by Sentinel` marker).
+pub fn rollback_system_trust_with_sssd(
+    platform: &PlatformInfo,
+    sssd_ca_db_path: Option<&Path>,
+    audit: &AuditSink,
+    dry_run: bool,
+) -> Result<TrustActionResult> {
     let mut to_remove: Vec<PathBuf> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let anchor_dir = Path::new(&platform.trust_anchor_dir);
     ensure_not_symlink(anchor_dir)?;
 
@@ -1024,6 +1134,31 @@ pub fn rollback_system_trust(
         }
     }
 
+    if let Some(sssd_db) = sssd_ca_db_path {
+        if let Ok(meta) = fs::symlink_metadata(sssd_db) {
+            if meta.file_type().is_symlink() {
+                return Err(SentinelError::Security(format!(
+                    "refusing rollback on symlinked SSSD CA DB: {}",
+                    sssd_db.display()
+                )));
+            }
+            if meta.file_type().is_file() {
+                let bytes = read_regular_file_fd_bounded(sssd_db, MAX_CERT_FILE_BYTES)?;
+                if bytes
+                    .windows(SENTINEL_SSSD_CA_DB_MARKER.len())
+                    .any(|w| w == SENTINEL_SSSD_CA_DB_MARKER.as_bytes())
+                {
+                    to_remove.push(sssd_db.to_path_buf());
+                } else {
+                    warnings.push(format!(
+                        "Preserved {} because it does not carry Sentinel's management header",
+                        sssd_db.display()
+                    ));
+                }
+            }
+        }
+    }
+
     let target_paths: Vec<String> = to_remove
         .iter()
         .map(|p| p.to_string_lossy().to_string())
@@ -1037,9 +1172,9 @@ pub fn rollback_system_trust(
             roots_processed: to_remove.len(),
             intermediates_processed: 0,
             target_paths,
-            warnings: Vec::new(),
+            warnings,
             message: format!(
-                "dry-run: would remove {} Sentinel-owned trust anchor file(s)",
+                "dry-run: would remove {} Sentinel-owned trust file(s)",
                 to_remove.len()
             ),
         });
@@ -1096,7 +1231,7 @@ pub fn rollback_system_trust(
         roots_processed: to_remove.len(),
         intermediates_processed: 0,
         target_paths,
-        warnings: Vec::new(),
+        warnings,
         message: format!(
             "removed {} Sentinel-owned trust file(s) and refreshed system trust store",
             to_remove.len()
@@ -1104,7 +1239,9 @@ pub fn rollback_system_trust(
     })
 }
 
-/// Import a DISA PKCS#7 (`.p7b`) or PEM bundle into a Sentinel PKI profile directory.
+/// Import a DISA PKCS#7 (`.p7b`) or PEM bundle into a custom Sentinel PKI profile directory.
+/// Refuses overwriting the packaged `dod` / `dod-nipr` profile or package-owned `/usr/share/sentinel/pki/dod`
+/// and stages the entire profile directory atomically before swapping it into place.
 pub fn import_pkcs7_bundle(
     bundle_path: &Path,
     dest_profile_dir: &Path,
@@ -1121,6 +1258,24 @@ pub fn import_pkcs7_bundle(
             "invalid PKI profile name: {}",
             sanitize_terminal(profile_name)
         )));
+    }
+    if profile_name.eq_ignore_ascii_case("dod")
+        || profile_name.eq_ignore_ascii_case("dod-nipr")
+        || dest_profile_dir.starts_with(Path::new("/usr/share/sentinel/pki/dod"))
+        || dest_profile_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case("dod"))
+            .unwrap_or(false)
+    {
+        let msg = "refusing to overwrite the packaged 'dod' PKI profile; choose a custom --profile <name> (e.g., --profile lab-pki or --profile sipr)";
+        audit.record_outcome_safe(
+            "trust.import",
+            AuditPhase::Denied,
+            &dest_profile_dir.to_string_lossy(),
+            msg,
+        );
+        return Err(SentinelError::Security(msg.to_string()));
     }
 
     // Read bundle bytes ONCE via O_NOFOLLOW fd (no TOCTOU or flag injection to openssl).
@@ -1219,23 +1374,37 @@ pub fn import_pkcs7_bundle(
     }
 
     ensure_not_symlink(dest_profile_dir)?;
-    let roots_dir = dest_profile_dir.join("roots");
-    let inters_dir = dest_profile_dir.join("intermediates");
-    ensure_not_symlink(&roots_dir)?;
-    ensure_not_symlink(&inters_dir)?;
+    let parent_dir = dest_profile_dir.parent().ok_or_else(|| {
+        SentinelError::InvalidInput("dest_profile_dir must have a parent directory".into())
+    })?;
+    if !parent_dir.exists() {
+        fs::create_dir_all(parent_dir)?;
+    }
+    ensure_not_symlink(parent_dir)?;
 
     audit.record(
         "trust.import",
         AuditPhase::Intent,
         &dest_profile_dir.to_string_lossy(),
         &format!(
-            "importing profile '{}' from {}",
+            "importing profile '{}' from {} ({} root(s))",
             sanitize_terminal(profile_name),
-            sanitize_terminal(&bundle_path.to_string_lossy())
+            sanitize_terminal(&bundle_path.to_string_lossy()),
+            roots.len()
         ),
     )?;
 
+    // Atomic stage-and-swap into a sibling staging directory so partial writes never leave
+    // a torn profile directory behind (AxL P0 #9).
+    let stage_dir = parent_dir.join(format!(".{profile_name}.staging.{}", std::process::id()));
+    let backup_dir = parent_dir.join(format!(".{profile_name}.backup.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage_dir);
+    let _ = fs::remove_dir_all(&backup_dir);
+
     let write_res: Result<Vec<String>> = (|| {
+        fs::create_dir_all(stage_dir.join("roots"))?;
+        fs::create_dir_all(stage_dir.join("intermediates"))?;
+
         let mut manifest_roots = Vec::with_capacity(roots.len());
         let mut written_paths = Vec::new();
         let mut used_root_names: HashSet<String> = HashSet::new();
@@ -1244,9 +1413,8 @@ pub fn import_pkcs7_bundle(
         for r in &roots {
             let safe_name = unique_cert_filename(&r.cn, &r.der_sha256, &mut used_root_names);
             let rel = format!("roots/{safe_name}.crt");
-            let dst = dest_profile_dir.join(&rel);
-            write_file_atomic(&dst, r.canonical_pem.as_bytes(), 0o644)?;
-            written_paths.push(dst.to_string_lossy().to_string());
+            write_file_atomic(&stage_dir.join(&rel), r.canonical_pem.as_bytes(), 0o644)?;
+            written_paths.push(dest_profile_dir.join(&rel).to_string_lossy().to_string());
             manifest_roots.push(ManifestRootEntry {
                 file: rel,
                 cn: r.cn.clone(),
@@ -1257,14 +1425,10 @@ pub fn import_pkcs7_bundle(
 
         for i in &inters {
             let safe_name = unique_cert_filename(&i.cn, &i.der_sha256, &mut used_inter_names);
-            let dst = inters_dir.join(format!("{safe_name}.crt"));
-            write_file_atomic(&dst, i.canonical_pem.as_bytes(), 0o644)?;
-            written_paths.push(dst.to_string_lossy().to_string());
+            let rel = format!("intermediates/{safe_name}.crt");
+            write_file_atomic(&stage_dir.join(&rel), i.canonical_pem.as_bytes(), 0o644)?;
+            written_paths.push(dest_profile_dir.join(&rel).to_string_lossy().to_string());
         }
-
-        // Prune stale `.crt` files from prior imports so expired/removed CAs do not linger.
-        prune_stale_crt_files(&roots_dir, &used_root_names)?;
-        prune_stale_crt_files(&inters_dir, &used_inter_names)?;
 
         let manifest = PkiManifest {
             schema_version: SUPPORTED_MANIFEST_SCHEMA,
@@ -1278,12 +1442,38 @@ pub fn import_pkcs7_bundle(
         let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| {
             SentinelError::InvalidInput(format!("manifest serialization failed: {e}"))
         })?;
-        let manifest_path = dest_profile_dir.join("manifest.json");
-        write_file_atomic(&manifest_path, manifest_json.as_bytes(), 0o644)?;
-        written_paths.push(manifest_path.to_string_lossy().to_string());
+        write_file_atomic(
+            &stage_dir.join("manifest.json"),
+            manifest_json.as_bytes(),
+            0o644,
+        )?;
+        written_paths.push(
+            dest_profile_dir
+                .join("manifest.json")
+                .to_string_lossy()
+                .to_string(),
+        );
+
+        let had_existing = fs::symlink_metadata(dest_profile_dir).is_ok();
+        if had_existing {
+            fs::rename(dest_profile_dir, &backup_dir)?;
+        }
+        if let Err(swap_err) = fs::rename(&stage_dir, dest_profile_dir) {
+            if had_existing {
+                let _ = fs::rename(&backup_dir, dest_profile_dir);
+            }
+            return Err(SentinelError::Io(swap_err));
+        }
+        if had_existing {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
 
         Ok(written_paths)
     })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
 
     let written_paths = match write_res {
         Ok(paths) => paths,
@@ -1297,6 +1487,15 @@ pub fn import_pkcs7_bundle(
             return Err(err);
         }
     };
+
+    let anchor_list: Vec<String> = roots
+        .iter()
+        .map(|r| format!("{} (SHA256:{})", r.cn, r.der_sha256))
+        .collect();
+    warnings.push(format!(
+        "Imported custom root anchor(s): {}",
+        anchor_list.join(", ")
+    ));
 
     audit.record(
         "trust.import",
@@ -1324,27 +1523,6 @@ pub fn import_pkcs7_bundle(
             dest_profile_dir.display()
         ),
     })
-}
-
-fn prune_stale_crt_files(dir: &Path, keep_stems: &HashSet<String>) -> Result<()> {
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return Ok(());
-    };
-    if !meta.file_type().is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)?.flatten() {
-        let p = entry.path();
-        if let Ok(em) = fs::symlink_metadata(&p) {
-            if em.file_type().is_file() && p.extension().and_then(|s| s.to_str()) == Some("crt") {
-                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-                if !keep_stems.contains(stem) {
-                    fs::remove_file(&p)?;
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Stage bounded in-memory PKCS#7 bytes into a private `0600` temp file and extract
@@ -1440,9 +1618,182 @@ pub struct CrlInstallResult {
     pub message: String,
 }
 
-/// Convert, parse, expiry-check, and optionally cryptographically verify one or more DER or
-/// multi-block PEM X.509 CRL files (e.g., DISA `CRLAutoCache` output) into a canonical PEM
-/// CRL bundle (`/etc/sssd/pki/sssd_auth_crl.pem`).
+/// Parsed metadata for a single validated X.509 CRL object.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrlEntrySummary {
+    pub issuer: String,
+    pub this_update_unix: i64,
+    pub next_update_unix: i64,
+    pub crl_number: Option<u64>,
+}
+
+/// Summary returned by `validate_crl_pem_file()` for `host` and `doctor` checks.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrlValidationSummary {
+    pub crls_validated: usize,
+    pub earliest_next_update_unix: Option<i64>,
+    pub entries: Vec<CrlEntrySummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CrlHighWaterEntry {
+    last_this_update_unix: i64,
+    last_crl_number: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CrlHighWaterState {
+    issuers: HashMap<String, CrlHighWaterEntry>,
+}
+
+fn crl_high_water_path(dest_crl_pem: &Path) -> PathBuf {
+    let mut os = dest_crl_pem.as_os_str().to_os_string();
+    os.push(".state.json");
+    PathBuf::from(os)
+}
+
+fn extract_crl_number_from_crl(crl: &CertificateRevocationList<'_>) -> Option<u64> {
+    // RFC 5280 §5.2.3 cRLNumber OID = 2.5.29.20, value is DER-encoded ASN.1 INTEGER.
+    for ext in crl.extensions() {
+        if ext.oid.to_id_string() == "2.5.29.20" {
+            let v = ext.value;
+            if v.len() >= 3 && v[0] == 0x02 {
+                let len = v[1] as usize;
+                if len > 0 && len <= 9 && v.len() >= 2 + len {
+                    let bytes = &v[2..2 + len];
+                    if (bytes[0] & 0x80) != 0 {
+                        return None;
+                    }
+                    let mut n = 0u64;
+                    for &b in bytes {
+                        n = n.checked_shl(8).unwrap_or(0) | (b as u64);
+                    }
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse, expiry-check, and optionally cryptographically verify an installed PEM/DER CRL bundle
+/// (used by `sentinel host configure --ocsp-policy crl-only` and `sentinel doctor`).
+pub fn validate_crl_pem_file(
+    crl_path: &Path,
+    verify_ca_bundle: Option<&Path>,
+) -> Result<CrlValidationSummary> {
+    ensure_not_symlink(crl_path)?;
+    let raw = read_regular_file_fd_bounded(crl_path, MAX_CRL_FILE_BYTES)?;
+    let der_blocks = extract_all_crl_der_blocks(&raw, crl_path)?;
+    let now = now_unix_secs();
+
+    let tmp_stage = if verify_ca_bundle.is_some() {
+        Some(PrivateTempDir::new("sentinel-crl-check")?)
+    } else {
+        None
+    };
+    let openssl_bin = if verify_ca_bundle.is_some() {
+        Some(resolve_openssl_bin()?)
+    } else {
+        None
+    };
+    let staged_ca = if let (Some(ca), Some(tmp)) = (verify_ca_bundle, &tmp_stage) {
+        let ca_bytes = read_regular_file_fd_bounded(ca, MAX_CERT_FILE_BYTES)?;
+        let p = tmp.path().join("ca_bundle.pem");
+        write_file_atomic(&p, &ca_bytes, 0o600)?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let mut entries = Vec::with_capacity(der_blocks.len());
+    let mut earliest_nu: Option<i64> = None;
+
+    for (idx, der) in der_blocks.into_iter().enumerate() {
+        let (_, crl) = CertificateRevocationList::from_der(&der).map_err(|e| {
+            SentinelError::InvalidInput(format!(
+                "malformed X.509 CRL block #{} in {}: {e}",
+                idx + 1,
+                sanitize_terminal(&crl_path.to_string_lossy())
+            ))
+        })?;
+        let this_upd = crl.last_update().timestamp();
+        if this_upd > now + 300 {
+            return Err(SentinelError::Security(format!(
+                "CRL block #{} in {} is not yet valid (thisUpdate in future)",
+                idx + 1,
+                sanitize_terminal(&crl_path.to_string_lossy())
+            )));
+        }
+        let nu_ts = crl
+            .next_update()
+            .ok_or_else(|| {
+                SentinelError::Security(format!(
+                    "CRL block #{} in {} missing nextUpdate",
+                    idx + 1,
+                    sanitize_terminal(&crl_path.to_string_lossy())
+                ))
+            })?
+            .timestamp();
+        if nu_ts <= now {
+            return Err(SentinelError::Security(format!(
+                "CRL block #{} in {} is EXPIRED (nextUpdate={})",
+                idx + 1,
+                sanitize_terminal(&crl_path.to_string_lossy()),
+                format_unix_rfc3339(nu_ts.max(0) as u64)
+            )));
+        }
+        if let (Some(ca_p), Some(ossl), Some(tmp)) = (&staged_ca, &openssl_bin, &tmp_stage) {
+            let pem = der_to_canonical_crl_pem(&der);
+            let staged_crl = tmp.path().join("check.crl.pem");
+            write_file_atomic(&staged_crl, pem.as_bytes(), 0o600)?;
+            let out = sanitized_system_command(ossl)
+                .args([
+                    "crl",
+                    "-inform",
+                    "PEM",
+                    "-noout",
+                    "-verify",
+                    "-no-CAfile",
+                    "-no-CApath",
+                    "-no-CAstore",
+                    "-CAfile",
+                ])
+                .arg(ca_p)
+                .arg("-in")
+                .arg(&staged_crl)
+                .output()?;
+            if !out.status.success() {
+                return Err(SentinelError::Security(format!(
+                    "CRL block #{} in {} failed cryptographic signature verification against CA DB: {}",
+                    idx + 1,
+                    sanitize_terminal(&crl_path.to_string_lossy()),
+                    sanitize_terminal(String::from_utf8_lossy(&out.stderr).trim())
+                )));
+            }
+        }
+        earliest_nu = Some(match earliest_nu {
+            Some(prev) => prev.min(nu_ts),
+            None => nu_ts,
+        });
+        entries.push(CrlEntrySummary {
+            issuer: sanitize_terminal(&crl.issuer().to_string()),
+            this_update_unix: this_upd,
+            next_update_unix: nu_ts,
+            crl_number: extract_crl_number_from_crl(&crl),
+        });
+    }
+
+    Ok(CrlValidationSummary {
+        crls_validated: entries.len(),
+        earliest_next_update_unix: earliest_nu,
+        entries,
+    })
+}
+
+/// Convert, parse, expiry-check, anti-replay-check, and optionally cryptographically verify one or
+/// more DER or multi-block PEM X.509 CRL files (e.g., DISA `CRLAutoCache` output) into a canonical
+/// PEM CRL bundle (`/etc/sssd/pki/sssd_auth_crl.pem`).
 pub fn install_crl_bundle(
     source_path: &Path,
     dest_crl_pem: &Path,
@@ -1514,6 +1865,29 @@ pub fn install_crl_bundle(
     let mut combined_pem = String::new();
     let mut warnings = Vec::new();
     let mut validated_count = 0usize;
+
+    // Load persisted per-issuer CRL high-water mark to block CRL replay / downgrade attacks (AxL P0 #8).
+    let state_path = crl_high_water_path(dest_crl_pem);
+    let mut hw_state: CrlHighWaterState = match fs::symlink_metadata(&state_path) {
+        Ok(m) if m.file_type().is_file() => {
+            let bytes = read_regular_file_fd_bounded(&state_path, 1024 * 1024)?;
+            serde_json::from_slice(&bytes).map_err(|e| {
+                SentinelError::Security(format!(
+                    "corrupt CRL anti-replay state file {}: {e}",
+                    state_path.display()
+                ))
+            })?
+        }
+        Ok(_) => {
+            return Err(SentinelError::Security(format!(
+                "refusing non-regular CRL anti-replay state file: {}",
+                state_path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CrlHighWaterState::default(),
+        Err(e) => return Err(SentinelError::Io(e)),
+    };
+    let mut pending_hw: HashMap<String, CrlHighWaterEntry> = HashMap::new();
 
     if staged_ca.is_none() {
         warnings.push(
@@ -1637,6 +2011,53 @@ pub fn install_crl_bundle(
                 }
             }
 
+            let issuer_key = sanitize_terminal(&crl.issuer().to_string());
+            let crl_num = extract_crl_number_from_crl(&crl);
+            if let Some(prev) = hw_state.issuers.get(&issuer_key) {
+                if last_upd < prev.last_this_update_unix {
+                    let msg = format!(
+                        "CRL replay/downgrade detected for issuer '{issuer_key}': thisUpdate {} < previously installed {}",
+                        format_unix_rfc3339(last_upd.max(0) as u64),
+                        format_unix_rfc3339(prev.last_this_update_unix.max(0) as u64)
+                    );
+                    audit.record_outcome_safe(
+                        "trust.crl_install",
+                        AuditPhase::Denied,
+                        &dest_crl_pem.to_string_lossy(),
+                        &msg,
+                    );
+                    return Err(SentinelError::Security(msg));
+                }
+                if let (Some(prev_n), Some(cur_n)) = (prev.last_crl_number, crl_num) {
+                    if cur_n < prev_n {
+                        let msg = format!(
+                            "CRL replay/downgrade detected for issuer '{issuer_key}': cRLNumber {cur_n} < previously installed {prev_n}"
+                        );
+                        audit.record_outcome_safe(
+                            "trust.crl_install",
+                            AuditPhase::Denied,
+                            &dest_crl_pem.to_string_lossy(),
+                            &msg,
+                        );
+                        return Err(SentinelError::Security(msg));
+                    }
+                }
+            }
+            pending_hw
+                .entry(issuer_key)
+                .and_modify(|e| {
+                    if last_upd > e.last_this_update_unix {
+                        e.last_this_update_unix = last_upd;
+                    }
+                    if let Some(n) = crl_num {
+                        e.last_crl_number = Some(e.last_crl_number.map_or(n, |p| p.max(n)));
+                    }
+                })
+                .or_insert(CrlHighWaterEntry {
+                    last_this_update_unix: last_upd,
+                    last_crl_number: crl_num,
+                });
+
             if combined_pem.len().saturating_add(pem_crl.len()) > MAX_AGGREGATE_CRL_BYTES {
                 return Err(SentinelError::Security(format!(
                     "aggregate CRL bundle exceeds {} byte safety cap",
@@ -1683,6 +2104,13 @@ pub fn install_crl_bundle(
             &err.to_string(),
         );
         return Err(err);
+    }
+
+    for (issuer, entry) in pending_hw {
+        hw_state.issuers.insert(issuer, entry);
+    }
+    if let Ok(state_json) = serde_json::to_vec_pretty(&hw_state) {
+        let _ = write_file_atomic(&state_path, &state_json, 0o600);
     }
 
     audit.record(
@@ -1868,7 +2296,7 @@ mod tests {
             install_system_trust(&repo_dod_pki_dir(), &plat, Some(&sssd_db), &audit, true).unwrap();
         assert!(dry.ok && dry.dry_run);
         assert_eq!(dry.roots_processed, 4);
-        assert_eq!(dry.intermediates_processed, 41);
+        assert_eq!(dry.intermediates_processed, 12);
         assert!(!anchor_dir.exists());
 
         let inst = install_system_trust(&repo_dod_pki_dir(), &plat, Some(&sssd_db), &audit, false)
@@ -2037,6 +2465,145 @@ mod tests {
         let bad_crl = tmp.path().join("corrupt.crl");
         fs::write(&bad_crl, b"not a valid crl").unwrap();
         assert!(install_crl_bundle(&bad_crl, &out_crl, None, &audit, true).is_err());
+
+        // CRL anti-replay (AxL P0 #8): older thisUpdate or lower cRLNumber MUST be rejected!
+        let state_path = crl_high_water_path(&out_crl);
+        let mut st: CrlHighWaterState =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        for entry in st.issuers.values_mut() {
+            entry.last_this_update_unix += 3600;
+        }
+        fs::write(&state_path, serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+        let replay_err = install_crl_bundle(&crl_der, &out_crl, Some(&ca_crt), &audit, false)
+            .expect_err("replayed CRL with older thisUpdate must fail");
+        assert!(replay_err.to_string().contains("replay/downgrade"));
+
+        // validate_crl_pem_file parses & verifies signature cleanly.
+        let summary = validate_crl_pem_file(&out_crl, Some(&ca_crt)).unwrap();
+        assert_eq!(summary.crls_validated, 1);
+        assert!(summary.earliest_next_update_unix.is_some());
+        assert!(validate_crl_pem_file(&out_crl, Some(&other_crt)).is_err());
+
         assert!(audit.verify_chain().unwrap().valid);
+    }
+
+    #[test]
+    fn dod_profile_rejects_self_consistent_attacker_manifest_via_pinned_roots() {
+        let Ok(openssl) = resolve_openssl_bin() else {
+            return;
+        };
+        let tmp = PrivateTempDir::new("sentinel-dod-pin-test").unwrap();
+        let fake_dod = tmp.path().join("dod");
+        fs::create_dir_all(fake_dod.join("roots")).unwrap();
+        fs::create_dir_all(fake_dod.join("intermediates")).unwrap();
+
+        let key_p = tmp.path().join("attacker.key");
+        let crt_p = fake_dod.join("roots/Attacker_Root.crt");
+        assert!(
+            sanitized_system_command(&openssl)
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                ])
+                .arg(&key_p)
+                .arg("-out")
+                .arg(&crt_p)
+                .args(["-days", "365", "-subj", "/CN=Attacker Root CA"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let parsed =
+            parse_ca_certs_from_bytes("Attacker_Root.crt", &fs::read(&crt_p).unwrap(), true)
+                .unwrap();
+        let manifest = PkiManifest {
+            schema_version: 1,
+            package: "sentinel-dod-pki".to_string(),
+            profile: "dod-nipr".to_string(),
+            bundle_version: "2026.12.31".to_string(),
+            validation_policy: "root_anchored_dynamic".to_string(),
+            roots: vec![ManifestRootEntry {
+                file: "roots/Attacker_Root.crt".to_string(),
+                cn: parsed[0].cn.clone(),
+                not_after_utc: "2027-12-31T00:00:00Z".to_string(),
+                der_sha256: parsed[0].der_sha256.clone(),
+            }],
+            intermediates_dir: "intermediates".to_string(),
+        };
+        fs::write(
+            fake_dod.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut plat = crate::platform::parse_platform("ID=rocky\nVERSION_ID=\"9.5\"\n", false);
+        plat.trust_anchor_dir = tmp.path().join("anchors").to_string_lossy().to_string();
+        plat.trust_refresh_cmd.clear();
+
+        let (rep, valid_roots, _) =
+            inspect_pki_bundle(&fake_dod, &plat, &tmp.path().join("ca.pem"), 180).unwrap();
+        assert_eq!(valid_roots.len(), 0);
+        assert!(
+            rep.rejected
+                .iter()
+                .any(|r| r.contains("compile-time pinned DoD Root CA")),
+            "expected pinned root rejection, got {:?}",
+            rep.rejected
+        );
+
+        // trust import MUST refuse overwriting `dod` profile!
+        let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+        assert!(import_pkcs7_bundle(&crt_p, &fake_dod, "dod", &audit, false).is_err());
+        assert!(
+            import_pkcs7_bundle(&crt_p, &tmp.path().join("other"), "dod-nipr", &audit, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sssd_ca_db_filters_to_dod_id_intermediates_and_rollback_removes_managed_db() {
+        let pki_dod = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("pki")
+            .join("dod");
+        if !pki_dod.is_dir() {
+            return;
+        }
+        let tmp = PrivateTempDir::new("sentinel-sssd-scope-test").unwrap();
+        let mut plat = crate::platform::parse_platform("ID=rocky\nVERSION_ID=\"9.5\"\n", false);
+        plat.trust_anchor_dir = tmp.path().join("anchors").to_string_lossy().to_string();
+        plat.trust_refresh_cmd.clear();
+        fs::create_dir_all(&plat.trust_anchor_dir).unwrap();
+        let sssd_db = tmp.path().join("sssd_auth_ca_db.pem");
+        let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+
+        let res = install_system_trust(&pki_dod, &plat, Some(&sssd_db), &audit, false).unwrap();
+        assert!(res.ok);
+        let db_text = fs::read_to_string(&sssd_db).unwrap();
+        assert!(db_text.starts_with(SENTINEL_SSSD_CA_DB_MARKER));
+        assert!(db_text.contains("DOD ID CA"));
+        assert!(!db_text.contains("DOD EMAIL CA"));
+        assert!(!db_text.contains("DOD SW CA"));
+        assert!(!db_text.contains("DOD DERILITY CA"));
+
+        // Rollback removes BOTH system anchor AND Sentinel-managed SSSD CA DB!
+        let rb = rollback_system_trust_with_sssd(&plat, Some(&sssd_db), &audit, false).unwrap();
+        assert!(rb.ok);
+        assert!(!sssd_db.exists());
+
+        // Rollback preserves an admin-authored SSSD CA DB lacking Sentinel's marker!
+        fs::write(&sssd_db, b"# Admin CA DB\n").unwrap();
+        let rb2 = rollback_system_trust_with_sssd(&plat, Some(&sssd_db), &audit, false).unwrap();
+        assert!(rb2.ok);
+        assert!(sssd_db.exists());
+        assert!(rb2.warnings.iter().any(|w| w.contains("Preserved")));
     }
 }

@@ -202,10 +202,13 @@ export component SentinelApp inherits Window {
     in-out property <string> reader-name: "Checking smart card reader...";
     in-out property <int> reader-count: 0;
     in-out property <string> holder-name: "Reading Smart Card...";
+    in-out property <bool> reveal-ids: false;
     in-out property <string> edipi-text: "-";
+    in-out property <string> edipi-masked: "-";
     in-out property <string> agency-text: "-";
     in-out property <string> applet-text: "-";
     in-out property <string> guid-text: "-";
+    in-out property <string> guid-masked: "-";
     in-out property <string> pin-status-text: "Checking...";
     in-out property <string> pin-status-tone: "neutral";
     in-out property <int> retired-key-count: 0;
@@ -547,6 +550,12 @@ export component SentinelApp inherits Window {
                                 spacing: 8px;
                                 alignment: end;
                                 ActionButton {
+                                    label: root.reveal-ids ? "Hide ID" : "Show ID";
+                                    variant: "secondary";
+                                    enabled: root.card-present;
+                                    clicked => { root.reveal-ids = !root.reveal-ids; }
+                                }
+                                ActionButton {
                                     label: root.loading-card ? "Reading..." : "Refresh";
                                     busy: root.loading-card;
                                     variant: "secondary";
@@ -605,7 +614,7 @@ export component SentinelApp inherits Window {
                                         min-width: 0px;
                                         spacing: 3px;
                                         Text { text: "EDIPI"; font-size: Tokens.font-caption; color: Tokens.text-muted; }
-                                        Text { text: root.edipi-text; font-size: 15px; font-weight: 600; color: Tokens.text-primary; overflow: elide; }
+                                        Text { text: root.reveal-ids ? root.edipi-text : root.edipi-masked; font-size: 15px; font-weight: 600; color: Tokens.text-primary; overflow: elide; }
                                     }
                                     VerticalLayout {
                                         horizontal-stretch: 1;
@@ -667,7 +676,7 @@ export component SentinelApp inherits Window {
                                         min-width: 0px;
                                         spacing: 3px;
                                         Text { text: "CHUID GUID"; font-size: Tokens.font-caption; color: Tokens.text-muted; }
-                                        Text { text: root.guid-text; font-size: 13px; font-weight: 500; color: Tokens.text-secondary; overflow: elide; }
+                                        Text { text: root.reveal-ids ? root.guid-text : root.guid-masked; font-size: 13px; font-weight: 500; color: Tokens.text-secondary; overflow: elide; }
                                     }
                                 }
                             }
@@ -969,6 +978,13 @@ export component SentinelApp inherits Window {
                                     text: "Agent Socket: " + root.agent-socket;
                                     font-size: Tokens.font-caption;
                                     color: Tokens.text-secondary;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: "Note: routing a server enables ForwardAgent yes for that host only. Only route trusted servers and keep the PIN timer at 0s (Ask Every Time) so remote root cannot sign silently.";
+                                    font-size: Tokens.font-caption;
+                                    color: Tokens.text-muted;
                                     wrap: word-wrap;
                                 }
 

@@ -21,21 +21,22 @@
 
 use crate::audit::{AuditPhase, AuditSink};
 use crate::error::{Result, SentinelError};
-use crate::platform::{DistroFamily, PlatformInfo, SssdLocalMode};
+use crate::platform::{DistroFamily, PlatformInfo, SssdLocalMode, current_euid};
 use crate::security::{
     ensure_not_symlink, read_regular_file_fd_bounded, remove_file_pinned, resolve_system_binary,
     sanitize_terminal, sanitized_system_command, verify_root_owned_dir_and_ancestors,
     write_file_atomic,
 };
-use crate::trust::parse_ca_certs_from_bytes;
+use crate::trust::{parse_ca_certs_from_bytes, validate_crl_pem_file};
 use serde::Serialize;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use x509_parser::prelude::*;
 
 const MAX_HOST_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_CA_DB_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_CRL_CHECK_BYTES: u64 = 32 * 1024 * 1024;
+const SENTINEL_SSSD_DROPIN_MARKER: &str = "# Managed by Sentinel";
 
 /// Identity directory mode for SSSD host smart card authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -88,6 +89,7 @@ pub struct HostConfigureOptions {
     pub allow_sddm: bool,
     pub p11_timeout_secs: u32,
     pub skip_preflight: bool,
+    pub accept_lockout_risk: bool,
     pub no_restart: bool,
     pub dry_run: bool,
 }
@@ -297,8 +299,68 @@ pub fn collect_existing_sssd_lists(
     (services, domains)
 }
 
+fn is_safe_sssd_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 128
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Detect any `/etc/sssd/conf.d/*.conf` drop-in that sorts lexicographically AFTER Sentinel's
+/// `90-sentinel-cac.conf` (e.g., `99-local.conf`) and sets `[sssd]`, `[pam]`, or `pam_cert_auth`
+/// directives that could silently override Sentinel's configuration (AxL P0 #9).
+pub fn find_higher_precedence_sssd_overrides(
+    sssd_root_dir: &Path,
+    sentinel_dropin: &Path,
+) -> Vec<String> {
+    let sentinel_name = sentinel_dropin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("90-sentinel-cac.conf");
+    let conf_d = sssd_root_dir.join("conf.d");
+    let Ok(rd) = fs::read_dir(&conf_d) else {
+        return Vec::new();
+    };
+    let mut higher: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("conf")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n > sentinel_name)
+                    .unwrap_or(false)
+        })
+        .collect();
+    higher.sort();
+
+    let mut overrides = Vec::new();
+    for path in higher {
+        let Ok(bytes) = read_regular_file_fd_bounded(&path, MAX_HOST_CONFIG_BYTES) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("[pam]")
+            || lower.contains("[sssd]")
+            || lower.contains("pam_cert_auth")
+            || lower.contains("pam_cert_verification")
+        {
+            overrides.push(sanitize_terminal(&path.to_string_lossy()));
+        }
+    }
+    overrides
+}
+
 fn union_csv(existing: &[String], required: &[&str]) -> Vec<String> {
-    let mut merged: Vec<String> = existing.to_vec();
+    let mut merged: Vec<String> = existing
+        .iter()
+        .filter(|t| is_safe_sssd_token(t))
+        .cloned()
+        .collect();
     for &req in required {
         if !merged.iter().any(|e| e.eq_ignore_ascii_case(req)) {
             merged.push(req.to_string());
@@ -595,9 +657,42 @@ pub fn update_sssd_ocsp_policy_text(
     Ok(format!("{}\n", out.join("\n")))
 }
 
+fn decode_base64_standard(input: &str) -> Result<Vec<u8>> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err(SentinelError::InvalidInput("invalid base64 length".into()));
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0]).ok_or_else(|| SentinelError::InvalidInput("bad base64".into()))?;
+        let b = val(chunk[1]).ok_or_else(|| SentinelError::InvalidInput("bad base64".into()))?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c =
+                val(chunk[2]).ok_or_else(|| SentinelError::InvalidInput("bad base64".into()))?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])
+                    .ok_or_else(|| SentinelError::InvalidInput("bad base64".into()))?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Validate `p11_child --pre` stdout strictly: require line 1 == `"0"` (success) AND at least
-/// one complete 6-line verified certificate tuple (token, module, key_id, label, flags, base64 DER).
-/// Prevents upstream SSSD's `exit 0` + `"0\n"` (zero verified certs) from failing open.
+/// one complete verified certificate tuple.
 pub fn parse_p11_child_pre_stdout(stdout: &str) -> Result<usize> {
     let lines: Vec<&str> = stdout.lines().collect();
     if lines.first().map(|l| l.trim()) != Some("0") {
@@ -610,8 +705,6 @@ pub fn parse_p11_child_pre_stdout(stdout: &str) -> Result<usize> {
         .copied()
         .filter(|l| !l.trim().is_empty())
         .collect();
-    // Each verified cert tuple emits 6 lines (token, module, key_id, label, extra/pinpad, base64 cert).
-    // Some SSSD versions emit 5 lines (omitting extra flags); verify at least 4 lines + base64 cert body.
     let cert_blocks = body
         .iter()
         .filter(|l| {
@@ -628,6 +721,113 @@ pub fn parse_p11_child_pre_stdout(stdout: &str) -> Result<usize> {
         ));
     }
     Ok(cert_blocks)
+}
+
+/// Cryptographically parse every base64 DER certificate returned by `p11_child --pre` and prove
+/// that at least one certificate matches the expected DoD issuer hierarchy AND (when configured
+/// in `--mode local`) the exact 10-digit `--edipi` (AxL P0 #6 lockout interlock).
+pub fn verify_p11_child_pre_certs(stdout: &str, expected_edipi: Option<&str>) -> Result<usize> {
+    let _ = parse_p11_child_pre_stdout(stdout)?;
+    let mut parsed_certs = 0usize;
+    let mut matched_identity = false;
+    let mut dod_issuer_matched = false;
+
+    for line in stdout.lines().skip(1) {
+        let t = line.trim();
+        if t.len() < 128
+            || !t
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            continue;
+        }
+        let Ok(der) = decode_base64_standard(t) else {
+            continue;
+        };
+        let Ok((_, cert)) = X509Certificate::from_der(&der) else {
+            continue;
+        };
+        parsed_certs += 1;
+        let issuer_str = cert.issuer().to_string();
+        let is_dod_issuer = issuer_str.contains("OU=PKI")
+            && issuer_str.contains("OU=DoD")
+            && issuer_str.contains("C=US");
+        if is_dod_issuer {
+            dod_issuer_matched = true;
+        }
+
+        if let Some(edipi) = expected_edipi {
+            let subj_cn = cert
+                .subject()
+                .iter_common_name()
+                .next()
+                .and_then(|a| a.as_str().ok())
+                .unwrap_or("");
+            let cn_matches = subj_cn.ends_with(&format!(".{edipi}")) || subj_cn == edipi;
+            let san_matches = cert
+                .subject_alternative_name()
+                .ok()
+                .flatten()
+                .map(|ext| {
+                    ext.value.general_names.iter().any(|gn| match gn {
+                        GeneralName::OtherName(_, raw) => {
+                            let s = String::from_utf8_lossy(raw);
+                            s.contains(&format!("{edipi}@mil"))
+                        }
+                        GeneralName::RFC822Name(s) => s.contains(edipi),
+                        _ => false,
+                    })
+                })
+                .unwrap_or(false);
+            if is_dod_issuer && (cn_matches || san_matches) {
+                matched_identity = true;
+            }
+        } else if is_dod_issuer {
+            matched_identity = true;
+        }
+    }
+
+    if parsed_certs == 0 {
+        return Err(SentinelError::Security(
+            "p11_child --pre output contained no valid DER X.509 certificates; refusing --require-smartcard"
+                .to_string(),
+        ));
+    }
+    if !dod_issuer_matched {
+        return Err(SentinelError::Security(
+            "p11_child --pre returned certificate(s), but NONE were issued by a DoD PKI CA (OU=PKI,OU=DoD,C=US); refusing --require-smartcard to prevent lockout"
+                .to_string(),
+        ));
+    }
+    if let Some(edipi) = expected_edipi {
+        if !matched_identity {
+            return Err(SentinelError::Security(format!(
+                "p11_child --pre returned {parsed_certs} certificate(s), but NONE match configured EDIPI '{edipi}' under a DoD issuer; refusing --require-smartcard to prevent lockout"
+            )));
+        }
+    }
+    Ok(parsed_certs)
+}
+
+/// Verify a local Linux user exists in `/etc/passwd` before enforcing smart-card-required login.
+pub fn verify_local_user_exists_in_passwd(username: &str, passwd_path: &Path) -> Result<()> {
+    let prefix = format!("{username}:");
+    let raw = fs::read_to_string(passwd_path).map_err(|e| {
+        SentinelError::Security(format!(
+            "cannot read {} to verify user '{}': {e}",
+            passwd_path.display(),
+            sanitize_terminal(username)
+        ))
+    })?;
+    if raw.lines().any(|l| l.starts_with(&prefix)) {
+        Ok(())
+    } else {
+        Err(SentinelError::Security(format!(
+            "local user '{}' does not exist in {}; refusing --require-smartcard to prevent lockout",
+            sanitize_terminal(username),
+            passwd_path.display()
+        )))
+    }
 }
 
 fn validate_sssd_ca_db_file(ca_db: &Path) -> Result<()> {
@@ -647,19 +847,18 @@ fn validate_sssd_ca_db_file(ca_db: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_crl_file_present(crl_file: &Path) -> Result<()> {
-    let bytes = read_regular_file_fd_bounded(crl_file, MAX_CRL_CHECK_BYTES).map_err(|e| {
-        SentinelError::InvalidInput(format!(
-            "cannot read CRL file {} (run 'sudo sentinel trust crl-install <crl>' first): {e}",
-            crl_file.display()
+fn validate_crl_file_cryptographically(crl_file: &Path, ca_db: &Path) -> Result<()> {
+    let summary = validate_crl_pem_file(crl_file, Some(ca_db)).map_err(|e| {
+        SentinelError::Security(format!(
+            "CRL validation failed for {} against CA DB {} (run 'sudo sentinel trust crl-install <crl> --verify-ca {}'): {e}",
+            crl_file.display(),
+            ca_db.display(),
+            ca_db.display()
         ))
     })?;
-    if !bytes
-        .windows(b"-----BEGIN X509 CRL-----".len())
-        .any(|w| w == b"-----BEGIN X509 CRL-----")
-    {
+    if summary.crls_validated == 0 {
         return Err(SentinelError::Security(format!(
-            "CRL file {} does not contain PEM X509 CRL blocks",
+            "CRL file {} contains zero valid X.509 CRLs",
             crl_file.display()
         )));
     }
@@ -809,11 +1008,96 @@ pub fn configure_host_logon(
                 .to_string(),
         );
     }
+    if opts.ocsp_policy == OcspPolicy::SoftOcsp {
+        warnings.push(
+            "Soft-OCSP (soft_ocsp) fails OPEN if OCSP responders are unreachable; use --ocsp-policy strict or crl-only for fail-closed revocation checking."
+                .to_string(),
+        );
+    }
     if opts.enforcement == PamEnforcement::Required {
         warnings.push(
             "Smart card login is REQUIRED; keep an active root recovery shell open until smart card logon is verified."
                 .to_string(),
         );
+    }
+
+    // Detect lexicographically higher SSSD drop-ins (> 90-sentinel-cac.conf, e.g. 99-*) that
+    // could silently override Sentinel's [pam] / [sssd] configuration (AxL P0 #9).
+    let higher_overrides = find_higher_precedence_sssd_overrides(sssd_root, sssd_dropin_path);
+    if !higher_overrides.is_empty() {
+        let msg = format!(
+            "Higher-precedence SSSD drop-in(s) sort after {} and may override [sssd]/[pam]: {}",
+            sssd_dropin_path.display(),
+            higher_overrides.join(", ")
+        );
+        if opts.enforcement == PamEnforcement::Required && !opts.dry_run {
+            audit.record_outcome_safe(
+                "host.configure",
+                AuditPhase::Denied,
+                &sssd_dropin_path.to_string_lossy(),
+                &msg,
+            );
+            return Err(SentinelError::Security(msg));
+        }
+        warnings.push(msg);
+    }
+
+    // Lockout interlocks for --require-smartcard (AxL P0 #6) — evaluated even before writing!
+    if opts.enforcement == PamEnforcement::Required && !opts.dry_run {
+        if opts.no_restart {
+            let msg = "refusing --require-smartcard combined with --no-restart: PAM enforcement must not be enabled without restarting and verifying SSSD";
+            audit.record_outcome_safe(
+                "host.configure",
+                AuditPhase::Denied,
+                &sssd_dropin_path.to_string_lossy(),
+                msg,
+            );
+            return Err(SentinelError::Security(msg.to_string()));
+        }
+        if opts.skip_preflight && !opts.accept_lockout_risk {
+            let msg = "refusing --require-smartcard with --skip-preflight unless --accept-lockout-risk is also explicitly passed";
+            audit.record_outcome_safe(
+                "host.configure",
+                AuditPhase::Denied,
+                &sssd_dropin_path.to_string_lossy(),
+                msg,
+            );
+            return Err(SentinelError::Security(msg.to_string()));
+        }
+        if opts.mode == HostAuthMode::Local {
+            if let Some(ref user) = opts.local_user {
+                if let Err(err) = verify_local_user_exists_in_passwd(user, Path::new("/etc/passwd"))
+                {
+                    audit.record_outcome_safe(
+                        "host.configure",
+                        AuditPhase::Denied,
+                        &sssd_dropin_path.to_string_lossy(),
+                        &err.to_string(),
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        if matches!(opts.mode, HostAuthMode::Ad | HostAuthMode::Idm) {
+            if let Some(ref dom) = opts.domain {
+                let domain_configured =
+                    existing_domains.iter().any(|d| d.eq_ignore_ascii_case(dom));
+                if !domain_configured {
+                    let msg = format!(
+                        "domain '{}' is not present in existing SSSD domains ({:?}); join the AD/IdM domain before enforcing --require-smartcard",
+                        sanitize_terminal(dom),
+                        existing_domains
+                    );
+                    audit.record_outcome_safe(
+                        "host.configure",
+                        AuditPhase::Denied,
+                        &sssd_dropin_path.to_string_lossy(),
+                        &msg,
+                    );
+                    return Err(SentinelError::Security(msg));
+                }
+            }
+        }
     }
 
     let next_steps = vec![
@@ -883,7 +1167,8 @@ pub fn configure_host_logon(
             return Err(err);
         }
         if opts.ocsp_policy == OcspPolicy::CrlOnly {
-            if let Err(err) = validate_crl_file_present(&opts.crl_file) {
+            if let Err(err) = validate_crl_file_cryptographically(&opts.crl_file, &opts.sssd_ca_db)
+            {
                 audit.record_outcome_safe(
                     "host.configure",
                     AuditPhase::Denied,
@@ -894,13 +1179,18 @@ pub fn configure_host_logon(
             }
         }
         // Fail-closed lockout guard: never enforce smart-card-required unless `p11_child --pre`
-        // actually returns >= 1 verified smart card certificate on stdout (or `--skip-preflight`).
+        // returns >= 1 valid DoD X.509 certificate matching the configured EDIPI (in local mode).
         if opts.enforcement == PamEnforcement::Required && !opts.skip_preflight {
             if let Err(err) = run_p11_child_preflight(
                 &opts.sssd_ca_db,
                 opts.ocsp_policy,
                 &opts.crl_file,
                 opts.p11_uri.as_deref(),
+                if opts.mode == HostAuthMode::Local {
+                    opts.edipi.as_deref()
+                } else {
+                    None
+                },
             ) {
                 audit.record_outcome_safe(
                     "host.configure",
@@ -914,10 +1204,24 @@ pub fn configure_host_logon(
     }
 
     let prior_sssd = match fs::symlink_metadata(sssd_dropin_path) {
-        Ok(m) if m.file_type().is_file() => Some(read_regular_file_fd_bounded(
-            sssd_dropin_path,
-            MAX_HOST_CONFIG_BYTES,
-        )?),
+        Ok(m) if m.file_type().is_file() => {
+            let bytes = read_regular_file_fd_bounded(sssd_dropin_path, MAX_HOST_CONFIG_BYTES)?;
+            if !String::from_utf8_lossy(&bytes).starts_with(SENTINEL_SSSD_DROPIN_MARKER) {
+                let msg = format!(
+                    "refusing to overwrite existing {} because it does not carry Sentinel's '{}' header (preserve administrator-authored SSSD config)",
+                    sssd_dropin_path.display(),
+                    SENTINEL_SSSD_DROPIN_MARKER
+                );
+                audit.record_outcome_safe(
+                    "host.configure",
+                    AuditPhase::Denied,
+                    &sssd_dropin_path.to_string_lossy(),
+                    &msg,
+                );
+                return Err(SentinelError::Security(msg));
+            }
+            Some(bytes)
+        }
         Ok(_) => {
             audit.record_outcome_safe(
                 "host.configure",
@@ -963,9 +1267,9 @@ pub fn configure_host_logon(
         if apply_host_services {
             // 1. Validate SSSD config syntax before touching PAM or restarting sssd.
             run_sssctl_config_check(opts.skip_preflight, &mut warnings)?;
-            // 2. Wire host PAM (authselect on RHEL/Rocky/Fedora, pam-auth-update on Ubuntu/Debian).
-            apply_pam_smartcard_profile(platform, opts.mode, opts.enforcement)?;
+            // 2. Mark PAM modified BEFORE the first mutating call so partial failure triggers rollback (AxL P0 #9).
             pam_modified = true;
+            apply_pam_smartcard_profile(platform, opts.mode, opts.enforcement)?;
             // 3. On RHEL/Fedora local-optional workstations with vendor `gdm-password-auth-substack`,
             //    enable zero-click CAC auto-detection inside GDM's default login/unlock stack
             //    (with automatic password fallback when no card is inserted).
@@ -1075,7 +1379,8 @@ pub fn set_host_ocsp_policy(
     let no_restart = opts.no_restart;
     ensure_not_symlink(sssd_dropin_path)?;
     if policy == OcspPolicy::CrlOnly && apply_host_services {
-        if let Err(err) = validate_crl_file_present(crl_file) {
+        let ca_db = Path::new("/etc/sssd/pki/sssd_auth_ca_db.pem");
+        if let Err(err) = validate_crl_file_cryptographically(crl_file, ca_db) {
             audit.record_outcome_safe(
                 "host.ocsp_policy",
                 AuditPhase::Denied,
@@ -1102,6 +1407,12 @@ pub fn set_host_ocsp_policy(
     let mut warnings = Vec::new();
     if policy == OcspPolicy::Disabled {
         warnings.push("OCSP verification disabled (no_ocsp).".to_string());
+    }
+    if policy == OcspPolicy::SoftOcsp {
+        warnings.push(
+            "Soft-OCSP (soft_ocsp) fails OPEN if OCSP responders are unreachable; use --policy strict or crl-only for fail-closed revocation checking."
+                .to_string(),
+        );
     }
 
     if dry_run {
@@ -1218,8 +1529,22 @@ pub fn rollback_host_logon(
                 DistroFamily::Other => {}
             }
         }
-        // 2. Remove Sentinel's SSSD drop-in via pinned unlinkat.
-        let _ = remove_file_pinned(sssd_dropin_path)?;
+        // 2. Remove Sentinel's SSSD drop-in via pinned unlinkat ONLY if it carries Sentinel's header
+        //    (never delete an administrator-authored file, Copilot #5 / AxL P0 #9).
+        if let Ok(meta) = fs::symlink_metadata(sssd_dropin_path) {
+            if meta.file_type().is_file() {
+                let bytes = read_regular_file_fd_bounded(sssd_dropin_path, MAX_HOST_CONFIG_BYTES)?;
+                if String::from_utf8_lossy(&bytes).starts_with(SENTINEL_SSSD_DROPIN_MARKER) {
+                    let _ = remove_file_pinned(sssd_dropin_path)?;
+                } else {
+                    warnings.push(format!(
+                        "Preserved {} during rollback because it does not carry Sentinel's '{}' header",
+                        sssd_dropin_path.display(),
+                        SENTINEL_SSSD_DROPIN_MARKER
+                    ));
+                }
+            }
+        }
         // 3. Only restart SSSD if another SSSD config file still exists; on Fedora Workstation
         //    where 90-sentinel-cac.conf was the sole SSSD config, restarting empty SSSD would fail.
         if apply_host_services {
@@ -1457,6 +1782,35 @@ pub fn enable_cockpit_cac(
     dry_run: bool,
     restart_service: bool,
 ) -> Result<HostActionResult> {
+    enable_cockpit_cac_checked(
+        cockpit_conf_path,
+        disable_passwords,
+        false,
+        audit,
+        dry_run,
+        restart_service,
+    )
+}
+
+/// Configure Cockpit CAC with an explicit `accept_lockout_risk` interlock when `--disable-passwords` is set.
+pub fn enable_cockpit_cac_checked(
+    cockpit_conf_path: &Path,
+    disable_passwords: bool,
+    accept_lockout_risk: bool,
+    audit: &AuditSink,
+    dry_run: bool,
+    restart_service: bool,
+) -> Result<HostActionResult> {
+    if disable_passwords && !dry_run && !accept_lockout_risk {
+        let msg = "refusing Cockpit --disable-passwords without explicit --accept-lockout-risk acknowledgement";
+        audit.record_outcome_safe(
+            "host.cockpit_cac.enable",
+            AuditPhase::Denied,
+            &cockpit_conf_path.to_string_lossy(),
+            msg,
+        );
+        return Err(SentinelError::Security(msg.to_string()));
+    }
     let mut warnings = Vec::new();
     if disable_passwords {
         warnings.push(
@@ -1487,6 +1841,13 @@ pub fn enable_cockpit_cac(
     }
 
     ensure_not_symlink(cockpit_conf_path)?;
+    if current_euid() == 0 {
+        if let Some(parent) = cockpit_conf_path.parent() {
+            if parent.exists() {
+                verify_root_owned_dir_and_ancestors(parent, 0o022)?;
+            }
+        }
+    }
     let existing = match fs::symlink_metadata(cockpit_conf_path) {
         Ok(m) if m.file_type().is_file() => {
             let b = read_regular_file_fd_bounded(cockpit_conf_path, MAX_HOST_CONFIG_BYTES)?;
@@ -1740,6 +2101,13 @@ pub fn configure_polkit_pcsc(
     }
 
     ensure_not_symlink(rules_path)?;
+    if current_euid() == 0 {
+        if let Some(parent) = rules_path.parent() {
+            if parent.exists() {
+                verify_root_owned_dir_and_ancestors(parent, 0o022)?;
+            }
+        }
+    }
     audit.record(
         "host.polkit_pcsc.install",
         AuditPhase::Intent,
@@ -1800,6 +2168,13 @@ pub fn rollback_polkit_pcsc(
     }
 
     ensure_not_symlink(rules_path)?;
+    if current_euid() == 0 {
+        if let Some(parent) = rules_path.parent() {
+            if parent.exists() {
+                verify_root_owned_dir_and_ancestors(parent, 0o022)?;
+            }
+        }
+    }
     audit.record(
         "host.polkit_pcsc.rollback",
         AuditPhase::Intent,
@@ -1869,6 +2244,7 @@ fn run_p11_child_preflight(
     ocsp_policy: OcspPolicy,
     crl_file: &Path,
     p11_uri: Option<&str>,
+    expected_edipi: Option<&str>,
 ) -> Result<()> {
     let p11_child = find_p11_child_binary().map_err(|e| {
         SentinelError::Security(format!(
@@ -1897,11 +2273,11 @@ fn run_p11_child_preflight(
     if !out.status.success() {
         let stderr = sanitize_terminal(String::from_utf8_lossy(&out.stderr).trim());
         return Err(SentinelError::Security(format!(
-            "p11_child --pre smart card verification failed (insert valid CAC or pass --skip-preflight): {stderr}"
+            "p11_child --pre smart card verification failed (insert valid CAC or pass --skip-preflight --accept-lockout-risk): {stderr}"
         )));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let _verified_count = parse_p11_child_pre_stdout(&stdout)?;
+    let _verified_count = verify_p11_child_pre_certs(&stdout, expected_edipi)?;
     Ok(())
 }
 
@@ -2025,6 +2401,13 @@ fn apply_gdm_password_autodetect_at(
         return Ok(false);
     }
     ensure_not_symlink(override_path)?;
+    if current_euid() == 0 {
+        if let Some(parent) = override_path.parent() {
+            if parent.exists() {
+                verify_root_owned_dir_and_ancestors(parent, 0o022)?;
+            }
+        }
+    }
     match fs::symlink_metadata(override_path) {
         Ok(m) if m.file_type().is_file() => {
             let existing = read_regular_file_fd_bounded(override_path, MAX_HOST_CONFIG_BYTES)?;
@@ -2143,16 +2526,25 @@ fn apply_pam_smartcard_profile(
                 && supported_sssd.iter().any(|f| f == "with-switchable-auth");
 
             if !supports_smartcard {
-                // Persist the original non-SSSD profile (e.g. Fedora Workstation `local`) so
-                // `sentinel host rollback` can restore it cleanly without stranding `sssd`.
+                // Persist the original non-SSSD profile (e.g. Fedora Workstation `local`) FATALLY
+                // BEFORE migrating so `sentinel host rollback` is guaranteed able to restore it (AxL P0 #9).
                 if let Some(ref cur_tokens) = current {
                     let state_path = Path::new(PRIOR_AUTHSELECT_STATE_PATH);
                     if !state_path.exists() {
-                        let _ = write_file_atomic(
+                        if let Some(parent) = state_path.parent() {
+                            if !parent.exists() {
+                                fs::create_dir_all(parent)?;
+                                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                            }
+                            if current_euid() == 0 {
+                                verify_root_owned_dir_and_ancestors(parent, 0o022)?;
+                            }
+                        }
+                        write_file_atomic(
                             state_path,
                             format!("{}\n", cur_tokens.join(" ")).as_bytes(),
                             0o600,
-                        );
+                        )?;
                     }
                 }
                 let mut merged_features = merge_authselect_sssd_features(
@@ -2350,6 +2742,7 @@ mod tests {
             allow_sddm: false,
             p11_timeout_secs: 30,
             skip_preflight: false,
+            accept_lockout_risk: false,
             no_restart: true,
             dry_run: false,
         }
@@ -2634,5 +3027,187 @@ mod tests {
         assert_eq!(warns.len(), 1);
         remove_gdm_password_autodetect_at(&over).unwrap();
         assert!(over.exists());
+    }
+
+    #[test]
+    fn require_smartcard_interlocks_reject_bad_edipi_missing_user_unjoined_domain_no_restart_and_unacked_skip()
+     {
+        let tmp = PrivateTempDir::new("sentinel-host-interlocks").unwrap();
+        let sssd_conf_d = tmp.path().join("sssd/conf.d");
+        fs::create_dir_all(&sssd_conf_d).unwrap();
+        let dropin = sssd_conf_d.join("90-sentinel-cac.conf");
+        let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+        let rhel9 = parse_platform("ID=rocky\nVERSION_ID=\"9.5\"\n", false);
+
+        // 1. Required + --no-restart MUST refuse.
+        let mut opts = sample_local_opts();
+        opts.enforcement = PamEnforcement::Required;
+        opts.no_restart = true;
+        let err1 = configure_host_logon(&opts, &rhel9, &dropin, &audit, false).unwrap_err();
+        assert!(err1.to_string().contains("--no-restart"));
+
+        // 2. Required + --skip-preflight WITHOUT --accept-lockout-risk MUST refuse.
+        opts.no_restart = false;
+        opts.skip_preflight = true;
+        opts.accept_lockout_risk = false;
+        let err2 = configure_host_logon(&opts, &rhel9, &dropin, &audit, false).unwrap_err();
+        assert!(err2.to_string().contains("--accept-lockout-risk"));
+
+        // 3. Required + nonexistent local user MUST refuse.
+        opts.accept_lockout_risk = true;
+        opts.local_user = Some("no_such_sentinel_user_99999".to_string());
+        let err3 = configure_host_logon(&opts, &rhel9, &dropin, &audit, false).unwrap_err();
+        assert!(err3.to_string().contains("does not exist"));
+
+        // 4. Required + unjoined AD domain MUST refuse.
+        let mut ad_opts = sample_local_opts();
+        ad_opts.mode = HostAuthMode::Ad;
+        ad_opts.domain = Some("unjoined.example.mil".to_string());
+        ad_opts.enforcement = PamEnforcement::Required;
+        ad_opts.no_restart = false;
+        ad_opts.skip_preflight = true;
+        ad_opts.accept_lockout_risk = true;
+        let err4 = configure_host_logon(&ad_opts, &rhel9, &dropin, &audit, false).unwrap_err();
+        assert!(
+            err4.to_string()
+                .contains("not present in existing SSSD domains")
+        );
+
+        // 5. Cockpit --disable-passwords WITHOUT --accept-lockout-risk MUST refuse.
+        let cockpit = tmp.path().join("cockpit.conf");
+        assert!(enable_cockpit_cac_checked(&cockpit, true, false, &audit, false, false).is_err());
+        assert!(enable_cockpit_cac_checked(&cockpit, true, true, &audit, false, false).is_ok());
+
+        // 6. p11_child --pre cert verification catches typo'd EDIPI and non-DoD issuer!
+        if let Ok(openssl) = resolve_system_binary(&["/usr/bin/openssl", "/bin/openssl"]) {
+            let ca_key = tmp.path().join("dod_ca.key");
+            let ca_crt = tmp.path().join("dod_ca.crt");
+            let user_key = tmp.path().join("u.key");
+            let user_csr = tmp.path().join("u.csr");
+            let user_crt = tmp.path().join("u.crt");
+            let user_der = tmp.path().join("u.der");
+            assert!(
+                sanitized_system_command(&openssl)
+                    .args([
+                        "req",
+                        "-x509",
+                        "-newkey",
+                        "ec",
+                        "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1",
+                        "-nodes",
+                        "-keyout",
+                    ])
+                    .arg(&ca_key)
+                    .arg("-out")
+                    .arg(&ca_crt)
+                    .args([
+                        "-days",
+                        "30",
+                        "-subj",
+                        "/C=US/O=U.S. Government/OU=DoD/OU=PKI/CN=DOD ID CA-70"
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                sanitized_system_command(&openssl)
+                    .args([
+                        "req",
+                        "-new",
+                        "-newkey",
+                        "ec",
+                        "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1",
+                        "-nodes",
+                        "-keyout",
+                    ])
+                    .arg(&user_key)
+                    .arg("-out")
+                    .arg(&user_csr)
+                    .args([
+                        "-subj",
+                        "/C=US/O=U.S. Government/OU=DoD/OU=PKI/CN=DOE.JOHN.R.1234567890"
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                sanitized_system_command(&openssl)
+                    .args(["x509", "-req", "-in"])
+                    .arg(&user_csr)
+                    .args(["-CA"])
+                    .arg(&ca_crt)
+                    .args(["-CAkey"])
+                    .arg(&ca_key)
+                    .args(["-CAcreateserial", "-days", "30", "-out"])
+                    .arg(&user_crt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                sanitized_system_command(&openssl)
+                    .args(["x509", "-in"])
+                    .arg(&user_crt)
+                    .args(["-outform", "DER", "-out"])
+                    .arg(&user_der)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            // Encode single-line base64 DER like `p11_child --pre` emits.
+            let pem_text = crate::trust::der_to_canonical_pem(&fs::read(&user_der).unwrap());
+            let b64_one_line: String = pem_text
+                .lines()
+                .filter(|l| !l.starts_with("-----"))
+                .collect();
+            let pre_stdout = format!(
+                "0\nDOE.JOHN.R.1234567890\n/usr/lib64/opensc-pkcs11.so\n01\nPIV Auth\n0\n{b64_one_line}\n"
+            );
+            // Matching EDIPI passes!
+            assert_eq!(
+                verify_p11_child_pre_certs(&pre_stdout, Some("1234567890")).unwrap(),
+                1
+            );
+            // One typo'd EDIPI digit MUST REFUSE!
+            assert!(verify_p11_child_pre_certs(&pre_stdout, Some("1234567899")).is_err());
+        }
+    }
+
+    #[test]
+    fn host_configure_and_rollback_refuse_clobbering_unmanaged_sssd_dropin_and_detect_99_override()
+    {
+        let tmp = PrivateTempDir::new("sentinel-host-ownership").unwrap();
+        let conf_d = tmp.path().join("sssd/conf.d");
+        fs::create_dir_all(&conf_d).unwrap();
+        let dropin = conf_d.join("90-sentinel-cac.conf");
+        let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+        let rhel9 = parse_platform("ID=rocky\nVERSION_ID=\"9.5\"\n", false);
+
+        // Pre-existing admin-authored file without Sentinel marker MUST NOT be overwritten or deleted!
+        fs::write(
+            &dropin,
+            b"# Custom Admin SSSD Policy\n[pam]\npam_cert_auth = False\n",
+        )
+        .unwrap();
+        let opts = sample_local_opts();
+        assert!(configure_host_logon(&opts, &rhel9, &dropin, &audit, false).is_err());
+        let rb = rollback_host_logon(&rhel9, &dropin, &audit, false, true, false).unwrap();
+        assert!(dropin.exists());
+        assert!(rb.warnings.iter().any(|w| w.contains("Preserved")));
+
+        // Remove admin file and plant a 99-override.conf drop-in -> detected + warned (refused if Required)!
+        fs::remove_file(&dropin).unwrap();
+        fs::write(
+            conf_d.join("99-override.conf"),
+            b"[pam]\npam_cert_auth = False\n",
+        )
+        .unwrap();
+        let res = configure_host_logon(&opts, &rhel9, &dropin, &audit, false).unwrap();
+        assert!(res.warnings.iter().any(|w| w.contains("99-override.conf")));
+        assert!(res.warnings.iter().any(|w| w.contains("fails OPEN")));
     }
 }

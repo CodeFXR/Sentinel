@@ -21,7 +21,7 @@ use crate::security::{
     verify_root_owned_dir_and_ancestors, write_file_atomic,
 };
 use crate::ssh::discover_pkcs11_library;
-use crate::trust::parse_ca_certs_from_bytes;
+use crate::trust::{PINNED_DOD_ROOT_SHA256, parse_ca_certs_from_bytes};
 use serde::Serialize;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
@@ -434,7 +434,7 @@ pub fn configure_browsers_nss(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let mut validated_roots: Vec<(String, PathBuf)> = Vec::new();
+    let mut validated_roots: Vec<(String, PathBuf, String)> = Vec::new();
     if fs::symlink_metadata(dod_roots_dir).is_ok() {
         verify_trusted_roots_dir(dod_roots_dir)?;
         let mut entries: Vec<PathBuf> = fs::read_dir(dod_roots_dir)?
@@ -464,19 +464,32 @@ pub fn configure_browsers_nss(
                 }
             };
             match parse_ca_certs_from_bytes(nick, &bytes, true) {
-                Ok(parsed)
-                    if parsed.iter().any(|c| {
+                Ok(parsed) => {
+                    if let Some(root_cert) = parsed.into_iter().find(|c| {
                         c.is_self_signed
                             && c.not_before_unix <= now_unix
                             && now_unix <= c.not_after_unix
-                    }) =>
-                {
-                    validated_roots.push((nick.to_string(), p));
-                }
-                Ok(_) => {
-                    warnings.push(format!(
-                        "Skipped expired or not-yet-valid root cert '{nick}'"
-                    ));
+                    }) {
+                        // Pin browser NSS imports strictly to verified DoD Root CA hashes (AxL P0 #10).
+                        let pinned_ok = PINNED_DOD_ROOT_SHA256.iter().any(|(_, expected)| {
+                            crate::security::constant_time_eq(
+                                root_cert.der_sha256.as_bytes(),
+                                expected.as_bytes(),
+                            )
+                        });
+                        if pinned_ok {
+                            validated_roots.push((nick.to_string(), p, root_cert.der_sha256));
+                        } else {
+                            warnings.push(format!(
+                                "Skipped unpinned root cert '{}' (SHA256:{})",
+                                nick, root_cert.der_sha256
+                            ));
+                        }
+                    } else {
+                        warnings.push(format!(
+                            "Skipped expired or not-yet-valid root cert '{nick}'"
+                        ));
+                    }
                 }
                 Err(e) => {
                     warnings.push(format!("Skipped invalid CA root cert '{nick}': {e}"));
@@ -581,9 +594,31 @@ pub fn configure_browsers_nss(
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
 
-        for (nick, root_crt) in &validated_roots {
+        for (nick, root_crt, expected_sha256) in &validated_roots {
             if certutil_has_exact_nickname(&cert_list, nick) {
-                continue;
+                // Verify the existing NSS entry's certificate fingerprint matches the pinned DoD root!
+                let export_ok = user_session_command(&certutil)
+                    .args(["-d", &db_arg, "-L", "-n", nick, "-a"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| parse_ca_certs_from_bytes(nick, &o.stdout, true).ok())
+                    .map(|certs| {
+                        certs.iter().any(|c| {
+                            crate::security::constant_time_eq(
+                                c.der_sha256.as_bytes(),
+                                expected_sha256.as_bytes(),
+                            )
+                        })
+                    })
+                    .unwrap_or(false);
+                if export_ok {
+                    continue;
+                }
+                // Replace mismatched/stale cert under this nickname.
+                let _ = user_session_command(&certutil)
+                    .args(["-d", &db_arg, "-D", "-n", nick])
+                    .output();
             }
             let out = user_session_command(&certutil)
                 .args(["-d", &db_arg, "-A", "-t", "C,,", "-n", nick, "-i"])
@@ -635,6 +670,119 @@ pub fn configure_browsers_nss(
         ok: warnings.is_empty(),
         dry_run: false,
         action: "desktop_configure_browsers".to_string(),
+        targets,
+        warnings,
+        message,
+    })
+}
+
+/// Remove Sentinel's registered PKCS#11 smart card module and DoD Root CA entries from
+/// discovered user browser NSS databases (symmetric rollback for `configure_browsers_nss`, AxL P0 #10).
+pub fn remove_browsers_nss(
+    home_dir: &Path,
+    audit: &AuditSink,
+    dry_run: bool,
+) -> Result<DesktopActionResult> {
+    let dbs = discover_nss_databases(home_dir);
+    let targets: Vec<String> = dbs
+        .iter()
+        .map(|(name, p)| format!("{name}: {}", p.display()))
+        .collect();
+    if dry_run {
+        return Ok(DesktopActionResult {
+            ok: true,
+            dry_run: true,
+            action: "desktop_remove_browsers".to_string(),
+            targets,
+            warnings: Vec::new(),
+            message: format!(
+                "dry-run: would remove Sentinel PKCS#11 module and DoD root entries from {} NSS database(s)",
+                dbs.len()
+            ),
+        });
+    }
+    let certutil = resolve_system_binary(&["/usr/bin/certutil"]).map_err(|_| {
+        SentinelError::InvalidInput(
+            "/usr/bin/certutil not found; install nss-tools / libnss3-tools".into(),
+        )
+    })?;
+    let modutil = resolve_system_binary(&["/usr/bin/modutil"]).map_err(|_| {
+        SentinelError::InvalidInput(
+            "/usr/bin/modutil not found; install nss-tools / libnss3-tools".into(),
+        )
+    })?;
+
+    audit.record(
+        "desktop.browsers_remove",
+        AuditPhase::Intent,
+        &home_dir.to_string_lossy(),
+        &format!(
+            "removing Sentinel PKCS#11 module/roots from {} NSS DB(s)",
+            dbs.len()
+        ),
+    )?;
+
+    let mut warnings = Vec::new();
+    let mut removed_modules = 0usize;
+    let mut removed_roots = 0usize;
+    let root_nicks = [
+        "DoD_Root_CA_3",
+        "DoD_Root_CA_4",
+        "DoD_Root_CA_5",
+        "DoD_Root_CA_6",
+    ];
+
+    for (browser, db_path) in &dbs {
+        if !is_real_file(&db_path.join("cert9.db")) {
+            continue;
+        }
+        let db_arg = format!("sql:{}", db_path.display());
+        if !browser.contains("(Flatpak)") && !browser.contains("(Snap)") {
+            let del = user_session_command(&modutil)
+                .args(["-force", "-dbdir", &db_arg, "-delete", MODULE_DISPLAY_NAME])
+                .output()?;
+            if del.status.success() {
+                removed_modules += 1;
+            }
+        }
+        let cert_list = user_session_command(&certutil)
+            .args(["-d", &db_arg, "-L"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        for nick in root_nicks {
+            if certutil_has_exact_nickname(&cert_list, nick) {
+                let del_c = user_session_command(&certutil)
+                    .args(["-d", &db_arg, "-D", "-n", nick])
+                    .output()?;
+                if del_c.status.success() {
+                    removed_roots += 1;
+                } else {
+                    warnings.push(format!("{browser}: failed to delete {nick}"));
+                }
+            }
+        }
+    }
+
+    let message = format!(
+        "Removed {} Sentinel PKCS#11 module(s) and {} DoD root entry(ies) across {} NSS database(s).",
+        removed_modules,
+        removed_roots,
+        dbs.len()
+    );
+    audit.record(
+        "desktop.browsers_remove",
+        AuditPhase::Completed,
+        &home_dir.to_string_lossy(),
+        &message,
+    )?;
+
+    Ok(DesktopActionResult {
+        ok: warnings.is_empty(),
+        dry_run: false,
+        action: "desktop_remove_browsers".to_string(),
         targets,
         warnings,
         message,

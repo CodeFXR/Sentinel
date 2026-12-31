@@ -299,6 +299,11 @@ pub fn init_ssh_client_with_agent(
 
     let mut warnings = Vec::new();
     let mut next_steps = Vec::new();
+    if remote_sudo {
+        warnings.push(format!(
+            "ForwardAgent yes exposes your local SSH agent socket to root/compromised processes on '{clean_host}'; only enable remote-sudo on trusted servers and keep Sentinel Agent at timeout 0."
+        ));
+    }
     if let Some(agent_sock) = identity_agent {
         next_steps.push(format!(
             "Start Sentinel Zero Trust Agent (GUI or CLI): sentinel agent --pin-timeout 0 (socket: {})",
@@ -320,10 +325,15 @@ pub fn init_ssh_client_with_agent(
             ));
         } else {
             warnings.push(
-                "No ssh-askpass helper found (/usr/libexec/openssh/ssh-askpass or ksshaskpass); omit '-c' from ssh-add or install openssh-askpass/ksshaskpass first, otherwise ssh-agent refuses -c signatures."
+                "No ssh-askpass helper found (/usr/libexec/openssh/ssh-askpass or ksshaskpass); refusing to recommend unguarded 'ssh-add -s' with ForwardAgent yes. Re-run with --sentinel-agent OR install openssh-askpass/ksshaskpass before loading keys with '-c -h'."
                     .to_string(),
             );
-            next_steps.push(format!("Load CAC into ssh-agent: ssh-add -s {pkcs11_lib}"));
+            next_steps.push(format!(
+                "Recommended: re-run with Sentinel Zero Trust Agent: sentinel ssh init-client --host {clean_host} --remote-sudo --sentinel-agent"
+            ));
+            next_steps.push(format!(
+                "Or install openssh-askpass, then run: ssh-add -c -h {clean_host} -s {pkcs11_lib}"
+            ));
         }
         next_steps.push(format!(
             "Connect and test remote sudo: ssh {clean_host} 'sudo -k && sudo id'"
@@ -751,23 +761,23 @@ pub fn verify_root_owned_authorized_keys_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Render `/etc/sudoers.d/90-sentinel-cac` drop-in content (default admin sudo timeout untouched).
-pub fn render_sudoers_dropin() -> &'static str {
-    "# Managed by Sentinel (sentinel ssh enable-remote-sudo)\nDefaults env_keep += \"SSH_AUTH_SOCK\"\n"
+/// Render `/etc/sudoers.d/90-sentinel-cac` drop-in content (enforces STIG V-258084
+/// `Defaults timestamp_timeout=0` by default so every `sudo` requires fresh CAC auth).
+pub fn render_sudoers_dropin() -> String {
+    render_sudoers_dropin_with_timeout(Some(0))
 }
 
-/// Render `/etc/sudoers.d/90-sentinel-cac` with an optional `Defaults timestamp_timeout=<minutes>`
-/// (`Some(0)` enforces DISA RHEL 9/10 STIG V-258084 re-authentication on every `sudo`).
+/// Render `/etc/sudoers.d/90-sentinel-cac` with an explicit `Defaults timestamp_timeout=<minutes>`.
+/// Passing `None` defaults to `0` (DISA RHEL 9/10 STIG V-258084 re-authentication on every `sudo`).
 pub fn render_sudoers_dropin_with_timeout(sudo_timeout_mins: Option<u32>) -> String {
-    let mut out = render_sudoers_dropin().to_string();
-    if let Some(mins) = sudo_timeout_mins {
-        if mins == 0 {
-            out.push_str(
-                "# DISA STIG V-258084 Zero Trust: re-authenticate on every sudo command\n",
-            );
-        }
-        out.push_str(&format!("Defaults timestamp_timeout={mins}\n"));
+    let mins = sudo_timeout_mins.unwrap_or(0);
+    let mut out = String::from(
+        "# Managed by Sentinel (sentinel ssh enable-remote-sudo)\nDefaults env_keep += \"SSH_AUTH_SOCK\"\n",
+    );
+    if mins == 0 {
+        out.push_str("# DISA STIG V-258084 Zero Trust: re-authenticate on every sudo command\n");
     }
+    out.push_str(&format!("Defaults timestamp_timeout={mins}\n"));
     out
 }
 
@@ -864,6 +874,8 @@ fn is_preauth_guard_line(trimmed: &str) -> bool {
         || (trimmed.contains("pam_env.so") && trimmed.starts_with("auth"))
         || (trimmed.contains("pam_faillock.so") && trimmed.contains("preauth"))
         || (trimmed.contains("pam_nologin.so") && trimmed.starts_with("auth"))
+        || (trimmed.contains("pam_usertype.so") && trimmed.starts_with("auth"))
+        || trimmed.starts_with("session")
 }
 
 /// Insert or replace Sentinel's remote-sudo PAM block cleanly inside `/etc/pam.d/sudo`.
@@ -1092,10 +1104,16 @@ pub fn enable_remote_sudo_with_options(
         _ => "pam_ssh_agent_auth.so",
     };
 
-    let sudoers_text = render_sudoers_dropin_with_timeout(sudo_timeout_mins);
+    let effective_sudo_timeout = sudo_timeout_mins.unwrap_or(0);
+    let sudoers_text = render_sudoers_dropin_with_timeout(Some(effective_sudo_timeout));
+    if effective_sudo_timeout > 0 {
+        warnings.push(format!(
+            "sudo timestamp_timeout is set to {effective_sudo_timeout} minute(s); repeat sudo commands within that window will NOT re-prompt for a CAC PIN (pass --sudo-timeout 0 for strict DISA STIG V-258084 per-sudo PIN)."
+        ));
+    }
     let mut next_steps = vec![
-        "On your workstation, load CAC with local confirmation + host restriction: ssh-add -c -h <server> -s <opensc-pkcs11.so>".to_string(),
-        "Connect via host-scoped SSH config (never global Host * ForwardAgent) and test 'sudo -v'".to_string(),
+        "On your workstation, route this host through Sentinel Zero Trust Agent: sentinel ssh init-client --host <server> --remote-sudo --sentinel-agent".to_string(),
+        "Connect via host-scoped SSH config (never global Host * ForwardAgent) and test 'sudo -k && sudo id'".to_string(),
     ];
     if mode == SshKeyMode::LocalKeys {
         warnings.push(
@@ -1513,8 +1531,8 @@ mod tests {
             "auth sufficient pam_rssh.so authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody"
         ));
 
-        // Optional STIG/admin sudo timeout rendering.
-        assert!(!render_sudoers_dropin_with_timeout(None).contains("timestamp_timeout"));
+        // Strict STIG V-258084 default: None -> timestamp_timeout=0!
+        assert!(render_sudoers_dropin_with_timeout(None).contains("Defaults timestamp_timeout=0"));
         assert!(
             render_sudoers_dropin_with_timeout(Some(0)).contains("Defaults timestamp_timeout=0")
         );
@@ -1541,15 +1559,82 @@ mod tests {
             fs::metadata(&sudoers).unwrap().permissions().mode() & 0o777,
             0o440
         );
+        let sudoers_body = fs::read_to_string(&sudoers).unwrap();
+        assert!(sudoers_body.contains("Defaults timestamp_timeout=0"));
         let updated_pam = fs::read_to_string(&pam).unwrap();
         assert!(updated_pam.contains("auth sufficient pam_ssh_agent_auth.so"));
         assert!(updated_pam.contains("authorized_keys_command_user=nobody"));
         assert!(updated_pam.contains("auth       include      system-auth"));
+
+        // Explicit nonzero timeout emits clear warning about skipped re-prompts.
+        let cached_en = enable_remote_sudo_with_options(
+            SshKeyMode::Sssd,
+            RemoteSudoBackend::PamSshAgentAuth,
+            Some(5),
+            &sudoers,
+            &pam,
+            &audit,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            cached_en
+                .warnings
+                .iter()
+                .any(|w| w.contains("will NOT re-prompt"))
+        );
 
         let dis = disable_remote_sudo(&sudoers, &pam, &audit, false).unwrap();
         assert!(dis.ok);
         assert!(!sudoers.exists());
         assert_eq!(fs::read_to_string(&pam).unwrap(), orig_pam);
         assert!(audit.verify_chain().unwrap().valid);
+    }
+
+    #[test]
+    fn init_client_remote_sudo_warns_on_forward_agent_and_never_suggests_unguarded_ssh_add() {
+        let dir = PrivateTempDir::new("sentinel-ssh-client-warn").unwrap();
+        let ssh_dir = dir.path().join("ssh");
+        let audit = AuditSink::new(dir.path().join("audit.jsonl"));
+        let res = init_ssh_client_with_agent(
+            "192.168.0.217",
+            Some("admin"),
+            None,
+            true,
+            Some(&dir.path().join("agent.sock")),
+            &ssh_dir,
+            &audit,
+            true,
+        )
+        .unwrap();
+        assert!(res.warnings.iter().any(|w| w.contains("ForwardAgent yes")));
+
+        // Even without --sentinel-agent (fallback path), NEVER recommend bare `ssh-add -s` without `-c -h`.
+        let fake_lib = dir.path().join("fake-pkcs11.so");
+        fs::write(&fake_lib, b"").unwrap();
+        if let Ok(res_no_agent) = init_ssh_client_with_agent(
+            "192.168.0.217",
+            Some("admin"),
+            None,
+            true,
+            None,
+            &ssh_dir,
+            &audit,
+            true,
+        ) {
+            assert!(
+                res_no_agent
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("ForwardAgent yes"))
+            );
+            assert!(
+                !res_no_agent
+                    .next_steps
+                    .iter()
+                    .any(|s| s.contains("ssh-add -s "))
+            );
+        }
     }
 }
