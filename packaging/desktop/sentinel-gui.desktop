@@ -2,8 +2,8 @@
 Type=Application
 Name=Sentinel
 Comment=DoD CAC and Smart Card Manager for Linux
-Exec=sentinel-gui
-Icon=sentinel-gui
+Exec=/usr/bin/sentinel-gui
+Icon=/usr/share/icons/hicolor/256x256/apps/sentinel-gui.png
 Terminal=false
 Categories=Security;System;Utility;
 StartupWMClass=sentinel-gui

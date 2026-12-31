@@ -1,0 +1,5 @@
+sentinel (0.1.0~rc.1-1) unstable; urgency=medium
+
+  * Initial native desktop workstation package for Sentinel pre-release.
+
+ -- CodeFXR <support@codefxr.com>  Thu, 31 Dec 2026 00:30:00 -0700

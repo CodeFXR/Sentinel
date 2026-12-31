@@ -1,5 +1,7 @@
-sentinel-core (0.1.0-1) unstable; urgency=medium
+sentinel-core (0.1.0~rc.1-1) unstable; urgency=medium
 
-  * Initial clean-slate pure-Rust headless sentinel-core package (Phase 0).
+  * First pre-release: DoD PKI lifecycle, PC/SC card/PIN tools, Zero Trust
+    PKCS#11 SSH agent, pam_rssh and pam_ssh_agent_auth remote sudo, SSSD/PAM/GDM
+    smart card auto-detection, Cockpit CAC, Polkit PC/SC, and audit chain.
 
- -- CodeFXR <support@codefxr.com>  Tue, 29 Dec 2026 14:00:00 -0700
+ -- CodeFXR <support@codefxr.com>  Thu, 31 Dec 2026 00:30:00 -0700

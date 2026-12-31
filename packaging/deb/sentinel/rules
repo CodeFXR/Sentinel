@@ -1,0 +1,18 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cd crates/sentinel-gui && if [ -d vendor ]; then \
+		cargo build --release --offline --locked; \
+	else \
+		cargo build --release --locked; \
+	fi
+
+override_dh_auto_install:
+	install -D -m 0755 crates/sentinel-gui/target/release/sentinel-gui debian/sentinel/usr/bin/sentinel-gui
+	install -D -m 0644 packaging/desktop/sentinel-gui.desktop debian/sentinel/usr/share/applications/sentinel-gui.desktop
+	for sz in 48 64 96 128 256; do \
+		install -D -m 0644 assets/icons/sentinel-$$sz.png debian/sentinel/usr/share/icons/hicolor/$${sz}x$${sz}/apps/sentinel-gui.png; \
+	done

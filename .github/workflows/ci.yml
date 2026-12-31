@@ -3,20 +3,22 @@ name: Sentinel CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   verify:
     name: Rust Lint, Test, and Boundary Gates
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install shellcheck
         run: |
@@ -42,43 +44,93 @@ jobs:
 
       - name: Lint shell scripts
         run: |
-          bash -n scripts/check_boundaries.sh scripts/vm_smoke_test.sh
-          shellcheck scripts/check_boundaries.sh scripts/vm_smoke_test.sh
+          bash -n scripts/*.sh
+          shellcheck scripts/*.sh
 
       - name: Enforce architecture and hygiene boundaries
         run: ./scripts/check_boundaries.sh target/release/sentinel
 
-      - name: Upload headless binary for container smoke tests
+      - name: Upload Ubuntu headless binary
         uses: actions/upload-artifact@v4
         with:
-          name: sentinel-linux-amd64
+          name: sentinel-ubuntu-amd64
           path: target/release/sentinel
 
-  tier1-container-smoke:
-    name: Tier-1 Headless Smoke (${{ matrix.name }})
-    needs: verify
+  verify-gui:
+    name: Desktop GUI Lint and Release Build
     runs-on: ubuntu-latest
-    container:
-      image: ${{ matrix.image }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Rocky Linux 9
-            image: rockylinux:9-minimal
-          - name: Ubuntu 24.04 LTS
-            image: ubuntu:24.04
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check GUI formatting and Clippy
+        working-directory: crates/sentinel-gui
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Build GUI release binary
+        working-directory: crates/sentinel-gui
+        run: |
+          cargo build --release --locked
+          ls -lh target/release/sentinel-gui
+          ldd target/release/sentinel-gui
+
+  ubuntu-container-smoke:
+    name: Tier-1 Headless Smoke (Ubuntu 24.04 LTS)
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: ubuntu:24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download compiled headless binary
         uses: actions/download-artifact@v4
         with:
-          name: sentinel-linux-amd64
+          name: sentinel-ubuntu-amd64
           path: /tmp/sentinel-bin
 
       - name: Run clean-room headless smoke test
         run: |
           chmod 0755 /tmp/sentinel-bin/sentinel
           ./scripts/vm_smoke_test.sh /tmp/sentinel-bin/sentinel "$PWD/pki"
+
+  rocky9-container-smoke:
+    name: Tier-1 Headless Build and Smoke (Rocky Linux 9)
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: quay.io/rockylinux/rockylinux:9
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build prerequisites and stable Rust
+        run: |
+          dnf install -y -q gcc openssl ca-certificates curl-minimal >/dev/null
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - name: Build glibc 2.34 headless binary and run smoke test
+        run: |
+          cargo build --release --locked -p sentinel-cli
+          ./scripts/vm_smoke_test.sh target/release/sentinel "$PWD/pki"

@@ -1,0 +1,304 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Verify Tag, Tests, and Boundaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag commit is reachable from main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "${GITHUB_SHA}" FETCH_HEAD
+
+      - name: Verify Cargo version matches tag
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          WS_VER="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          GUI_VER="$(awk -F'"' '/^version = /{print $2; exit}' crates/sentinel-gui/Cargo.toml)"
+          if [ "${TAG_VER}" != "${WS_VER}" ] || [ "${TAG_VER}" != "${GUI_VER}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml (${WS_VER}) / sentinel-gui (${GUI_VER})"
+            exit 1
+          fi
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Lint, test, and verify boundaries
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace -- --nocapture
+          cargo build --release --locked -p sentinel-cli
+          (cd crates/sentinel-gui && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings)
+          bash -n scripts/*.sh
+          shellcheck scripts/*.sh
+          ./scripts/check_boundaries.sh target/release/sentinel
+
+  build-el9-rpms:
+    name: Build Portable glibc 2.34 Binaries and RPMs (Rocky Linux 9)
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: quay.io/rockylinux/rockylinux:9
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install rpmbuild and stable Rust
+        run: |
+          dnf install -y -q rpm-build gcc tar gzip openssl ca-certificates curl-minimal >/dev/null
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - name: Build RPMs and portable binaries
+        run: |
+          SEMVER="${GITHUB_REF_NAME#v}"
+          PKG_VER="${SEMVER//-/\~}"
+          PKI_VER="2026.12.29"
+
+          mkdir -p /tmp/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} /tmp/stage dist
+
+          mkdir -p "/tmp/stage/sentinel-${PKG_VER}"
+          cp -a Cargo.toml Cargo.lock crates assets packaging LICENSE README.md "/tmp/stage/sentinel-${PKG_VER}/"
+          rm -rf "/tmp/stage/sentinel-${PKG_VER}/crates/sentinel-gui/target"
+          tar -C /tmp/stage -czf "/tmp/rpmbuild/SOURCES/sentinel-core-${PKG_VER}.tar.gz" "sentinel-${PKG_VER}"
+          cp "/tmp/rpmbuild/SOURCES/sentinel-core-${PKG_VER}.tar.gz" "/tmp/rpmbuild/SOURCES/sentinel-${PKG_VER}.tar.gz"
+
+          mkdir -p "/tmp/stage/sentinel-dod-pki-${PKI_VER}"
+          cp -a pki LICENSE "/tmp/stage/sentinel-dod-pki-${PKI_VER}/"
+          tar -C /tmp/stage -czf "/tmp/rpmbuild/SOURCES/sentinel-dod-pki-${PKI_VER}.tar.gz" "sentinel-dod-pki-${PKI_VER}"
+
+          sed "s/^Version:.*/Version:        ${PKG_VER}/" packaging/rpm/sentinel-core.spec > /tmp/rpmbuild/SPECS/sentinel-core.spec
+          sed "s/^Version:.*/Version:        ${PKG_VER}/" packaging/rpm/sentinel.spec > /tmp/rpmbuild/SPECS/sentinel.spec
+          cp packaging/rpm/sentinel-dod-pki.spec /tmp/rpmbuild/SPECS/
+
+          rpmbuild --nodeps --define '_topdir /tmp/rpmbuild' -bb /tmp/rpmbuild/SPECS/sentinel-dod-pki.spec
+          rpmbuild --nodeps --define '_topdir /tmp/rpmbuild' -bb /tmp/rpmbuild/SPECS/sentinel-core.spec
+          # Copy headless binary BEFORE sentinel.spec wipes BUILD/sentinel-${PKG_VER}
+          install -m 0755 "/tmp/rpmbuild/BUILD/sentinel-${PKG_VER}/target/release/sentinel" dist/sentinel
+
+          rpmbuild --nodeps --define '_topdir /tmp/rpmbuild' -bb /tmp/rpmbuild/SPECS/sentinel.spec
+          install -m 0755 "/tmp/rpmbuild/BUILD/sentinel-${PKG_VER}/crates/sentinel-gui/target/release/sentinel-gui" dist/sentinel-gui
+
+          cp /tmp/rpmbuild/RPMS/noarch/sentinel-dod-pki-*.rpm dist/
+          cp /tmp/rpmbuild/RPMS/x86_64/sentinel-core-*.rpm dist/
+          cp /tmp/rpmbuild/RPMS/x86_64/sentinel-[0-9]*.rpm dist/
+
+          ./scripts/vm_smoke_test.sh dist/sentinel "$PWD/pki"
+
+      - name: Upload RPMs and portable binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-el9-artifacts
+          path: dist/
+
+  publish:
+    name: Build DEBs, Sign Checksums, and Publish GitHub Release
+    needs: [verify, build-el9-rpms]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm tag still points to verified commit
+        run: |
+          tag_commit=$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")
+          if [ "${tag_commit}" != "${GITHUB_SHA}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} moved from ${GITHUB_SHA} to ${tag_commit}; aborting release."
+            exit 1
+          fi
+
+      - name: Download RPMs and portable glibc 2.34 binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: release-el9-artifacts
+          path: dist
+
+      - name: Build Debian and Ubuntu DEB packages and tarballs
+        run: |
+          SEMVER="${GITHUB_REF_NAME#v}"
+          PKG_VER="${SEMVER//-/\~}"
+          PKI_VER="2026.12.29"
+          chmod 0755 dist/sentinel dist/sentinel-gui
+
+          # Verify portable binary runs cleanly on Ubuntu 24.04
+          ./scripts/vm_smoke_test.sh dist/sentinel "$PWD/pki"
+
+          # 1. sentinel-dod-pki
+          PKI_ROOT=/tmp/deb-pki
+          mkdir -p "${PKI_ROOT}/DEBIAN" \
+                   "${PKI_ROOT}/usr/share/sentinel/pki/dod/roots" \
+                   "${PKI_ROOT}/usr/share/sentinel/pki/dod/intermediates" \
+                   "${PKI_ROOT}/usr/share/doc/sentinel-dod-pki"
+          install -m 0644 pki/dod/manifest.json "${PKI_ROOT}/usr/share/sentinel/pki/dod/manifest.json"
+          install -m 0644 pki/dod/roots/*.crt "${PKI_ROOT}/usr/share/sentinel/pki/dod/roots/"
+          install -m 0644 pki/dod/intermediates/*.crt "${PKI_ROOT}/usr/share/sentinel/pki/dod/intermediates/"
+          install -m 0644 LICENSE "${PKI_ROOT}/usr/share/doc/sentinel-dod-pki/copyright"
+          PKI_SIZE=$(du -sk "${PKI_ROOT}/usr" | awk '{print $1}')
+          cat > "${PKI_ROOT}/DEBIAN/control" <<EOF
+          Package: sentinel-dod-pki
+          Version: ${PKI_VER}-1
+          Architecture: all
+          Maintainer: CodeFXR <support@codefxr.com>
+          Installed-Size: ${PKI_SIZE}
+          Section: misc
+          Priority: optional
+          Homepage: https://github.com/CodeFXR/Sentinel
+          Description: DoD PKI Root and Intermediate CA trust bundle for Sentinel
+           Versioned DoD PKI trust anchor and intermediate CA certificate bundle packaged
+           independently of Sentinel binaries.
+          EOF
+          sed -i 's/^          //' "${PKI_ROOT}/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "${PKI_ROOT}" "dist/sentinel-dod-pki_${PKI_VER}-1_all.deb"
+
+          # 2. sentinel-core
+          CORE_ROOT=/tmp/deb-core
+          mkdir -p "${CORE_ROOT}/DEBIAN" \
+                   "${CORE_ROOT}/usr/bin" \
+                   "${CORE_ROOT}/var/log/sentinel" \
+                   "${CORE_ROOT}/etc/sentinel" \
+                   "${CORE_ROOT}/usr/share/doc/sentinel-core"
+          install -m 0755 dist/sentinel "${CORE_ROOT}/usr/bin/sentinel"
+          chmod 0750 "${CORE_ROOT}/var/log/sentinel"
+          chmod 0755 "${CORE_ROOT}/etc/sentinel"
+          install -m 0644 LICENSE "${CORE_ROOT}/usr/share/doc/sentinel-core/copyright"
+          install -m 0644 README.md "${CORE_ROOT}/usr/share/doc/sentinel-core/README.md"
+          CORE_SIZE=$(du -sk "${CORE_ROOT}/usr" | awk '{print $1}')
+          cat > "${CORE_ROOT}/DEBIAN/control" <<EOF
+          Package: sentinel-core
+          Version: ${PKG_VER}-1
+          Architecture: amd64
+          Maintainer: CodeFXR <support@codefxr.com>
+          Installed-Size: ${CORE_SIZE}
+          Depends: libc6 (>= 2.34), openssl
+          Recommends: sentinel-dod-pki, opensc, p11-kit, pcscd, sssd
+          Section: admin
+          Priority: optional
+          Homepage: https://github.com/CodeFXR/Sentinel
+          Description: Headless DoD CAC/PIV authentication, trust, and diagnostics engine
+           Sentinel Core provides the headless native Rust CLI (sentinel) for DoD Common
+           Access Card (CAC) and federal PIV management on Linux servers and workstations
+           with zero desktop GUI dependencies.
+          EOF
+          sed -i 's/^          //' "${CORE_ROOT}/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "${CORE_ROOT}" "dist/sentinel-core_${PKG_VER}-1_amd64.deb"
+
+          # 3. sentinel (desktop GUI)
+          GUI_ROOT=/tmp/deb-gui
+          mkdir -p "${GUI_ROOT}/DEBIAN" \
+                   "${GUI_ROOT}/usr/bin" \
+                   "${GUI_ROOT}/usr/share/applications" \
+                   "${GUI_ROOT}/usr/share/doc/sentinel"
+          install -m 0755 dist/sentinel-gui "${GUI_ROOT}/usr/bin/sentinel-gui"
+          install -m 0644 packaging/desktop/sentinel-gui.desktop "${GUI_ROOT}/usr/share/applications/sentinel-gui.desktop"
+          for sz in 48 64 96 128 256; do
+            install -D -m 0644 "assets/icons/sentinel-${sz}.png" \
+              "${GUI_ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps/sentinel-gui.png"
+          done
+          install -m 0644 LICENSE "${GUI_ROOT}/usr/share/doc/sentinel/copyright"
+          install -m 0644 README.md "${GUI_ROOT}/usr/share/doc/sentinel/README.md"
+          GUI_SIZE=$(du -sk "${GUI_ROOT}/usr" | awk '{print $1}')
+          cat > "${GUI_ROOT}/DEBIAN/control" <<EOF
+          Package: sentinel
+          Version: ${PKG_VER}-1
+          Architecture: amd64
+          Maintainer: CodeFXR <support@codefxr.com>
+          Installed-Size: ${GUI_SIZE}
+          Depends: sentinel-core (= ${PKG_VER}-1), sentinel-dod-pki, libc6 (>= 2.34)
+          Recommends: pinentry-gnome3 | pinentry-qt, libnss3-tools
+          Section: utils
+          Priority: optional
+          Homepage: https://github.com/CodeFXR/Sentinel
+          Description: Native desktop DoD CAC and smart card manager for Linux workstations
+           Sentinel provides the native desktop workstation application (sentinel-gui)
+           for DoD Common Access Card (CAC) and PIV smart cards on Linux.
+          EOF
+          sed -i 's/^          //' "${GUI_ROOT}/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "${GUI_ROOT}" "dist/sentinel_${PKG_VER}-1_amd64.deb"
+
+          # 4. Portable tarballs and SHA256SUMS
+          tar -C dist -czf "dist/sentinel-core-${SEMVER}-linux-amd64.tar.gz" sentinel
+          tar -C dist -czf "dist/sentinel-gui-${SEMVER}-linux-amd64.tar.gz" sentinel-gui
+          rm -f dist/sentinel dist/sentinel-gui
+
+          (cd dist && sha256sum ./*.rpm ./*.deb ./*.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign SHA256SUMS with keyless Cosign OIDC
+        run: |
+          cosign sign-blob --yes \
+            --bundle dist/SHA256SUMS.sigstore.json \
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          cat > /tmp/release-notes.md <<'EOF'
+          ## Sentinel Pre-Release
+
+          DoD CAC and PIV smart card authentication, trust management, and Zero Trust SSH tooling for Linux workstations and headless servers.
+
+          ### Included Packages
+
+          - **`sentinel-dod-pki`**: Versioned DoD Root and Intermediate CA certificate bundle (`noarch` RPM / `all` DEB).
+          - **`sentinel-core`**: Headless `sentinel` CLI (`libc`-only, zero GUI dependencies) for trust store management, PC/SC card and PIN tools, OpenSSH and remote `sudo` (`pam_ssh_agent_auth` and `pam_rssh`), SSSD/PAM/GDM smart card auto-detection, Cockpit CAC, Polkit PC/SC, and `doctor` diagnostics.
+          - **`sentinel`**: Native desktop workstation application (`sentinel-gui`) with background `systemd --user` Zero Trust SSH agent, browser NSS setup, and lock-on-removal controls.
+
+          ### Verification
+
+          Verify downloads with `sha256sum -c SHA256SUMS` or verify `SHA256SUMS` with `cosign verify-blob --bundle SHA256SUMS.sigstore.json`.
+          EOF
+          sed -i 's/^          //' /tmp/release-notes.md
+
+          gh release create "${GITHUB_REF_NAME}" \
+            ${PRERELEASE_FLAG} \
+            --title "Sentinel ${GITHUB_REF_NAME}" \
+            --notes-file /tmp/release-notes.md \
+            dist/*.rpm \
+            dist/*.deb \
+            dist/*.tar.gz \
+            dist/SHA256SUMS \
+            dist/SHA256SUMS.sigstore.json
