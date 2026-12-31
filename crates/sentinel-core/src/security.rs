@@ -70,6 +70,9 @@ pub fn ensure_not_symlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Maximum accepted PIN/passphrase length in bytes (prevents silent truncation).
+pub const MAX_PIN_BYTES: usize = 128;
+
 /// Page-isolated, memory-hardened smart card PIN buffer.
 ///
 /// Guarantees:
@@ -89,6 +92,7 @@ pub struct PinBuffer {
     len: usize,
     max_len: usize,
     mlock_active: bool,
+    dontdump_active: bool,
 }
 
 // SAFETY: `PinBuffer` uniquely owns its anonymous `mmap` region with no aliasing.
@@ -125,9 +129,10 @@ impl PinBuffer {
         let mlock_active = unsafe { libc::mlock(raw_ptr, page_size) == 0 };
 
         #[cfg(target_os = "linux")]
-        unsafe {
-            let _ = libc::madvise(raw_ptr, page_size, libc::MADV_DONTDUMP);
-        }
+        let dontdump_active =
+            unsafe { libc::madvise(raw_ptr, page_size, libc::MADV_DONTDUMP) == 0 };
+        #[cfg(not(target_os = "linux"))]
+        let dontdump_active = false;
 
         Ok(Self {
             ptr: raw_ptr.cast::<u8>(),
@@ -135,19 +140,25 @@ impl PinBuffer {
             len: 0,
             max_len: capped_max,
             mlock_active,
+            dontdump_active,
         })
     }
 
-    /// Construct a page-isolated `PinBuffer` from borrowed bytes, failing closed on `mmap` error.
+    /// Construct a page-isolated `PinBuffer` from borrowed bytes, failing closed on `mmap` error
+    /// or overlong input (never silently truncates).
     pub fn try_from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_PIN_BYTES {
+            return Err(SentinelError::InvalidInput(format!(
+                "PIN input exceeds maximum length of {MAX_PIN_BYTES} bytes"
+            )));
+        }
         let mut buf = Self::new_locked_capacity(bytes.len().max(16))?;
-        let copy_len = bytes.len().min(buf.max_len);
-        if copy_len > 0 {
-            // SAFETY: `buf.ptr` is valid for `buf.map_len >= buf.max_len >= copy_len` bytes.
+        if !bytes.is_empty() {
+            // SAFETY: `buf.ptr` is valid for `buf.map_len >= buf.max_len >= bytes.len()` bytes.
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.ptr, copy_len);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.ptr, bytes.len());
             }
-            buf.len = copy_len;
+            buf.len = bytes.len();
         }
         Ok(buf)
     }
@@ -174,6 +185,7 @@ impl PinBuffer {
                 len: 0,
                 max_len: 0,
                 mlock_active: false,
+                dontdump_active: false,
             },
         }
     }
@@ -241,6 +253,11 @@ impl PinBuffer {
     /// Whether `libc::mlock` succeeded for this buffer's dedicated page.
     pub fn is_mlocked(&self) -> bool {
         self.mlock_active
+    }
+
+    /// Whether Linux `MADV_DONTDUMP` succeeded for this buffer's dedicated page.
+    pub fn is_dontdump_active(&self) -> bool {
+        self.dontdump_active
     }
 
     /// Validate NIST SP 800-73-4 PIV / DoD CAC PIN syntax (6 to 8 ASCII digits).
@@ -965,5 +982,14 @@ mod tests {
             tmp.path().to_path_buf()
         };
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn pin_buffer_rejects_overlong_input_instead_of_truncating() {
+        let overlong = vec![b'1'; MAX_PIN_BYTES + 1];
+        assert!(PinBuffer::try_from_bytes(&overlong).is_err());
+        let exact = vec![b'1'; MAX_PIN_BYTES];
+        let buf = PinBuffer::try_from_bytes(&exact).unwrap();
+        assert_eq!(buf.len(), MAX_PIN_BYTES);
     }
 }

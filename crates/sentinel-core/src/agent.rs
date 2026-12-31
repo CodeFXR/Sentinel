@@ -19,10 +19,11 @@
 use crate::audit::{AuditPhase, AuditSink, format_unix_rfc3339};
 use crate::card::read_pin_from_tty;
 use crate::error::{Result, SentinelError};
-use crate::fips::{sha256_bytes, sha256_hex, sha384_bytes, sha512_bytes};
-use crate::platform::{current_euid, is_fips_enabled};
+use crate::fips::{sha256_bytes, sha384_bytes, sha512_bytes};
+use crate::platform::current_euid;
 use crate::security::{
-    PinBuffer, resolve_system_binary, sanitize_terminal, validate_trusted_system_library,
+    PinBuffer, PrivateTempDir, constant_time_eq, resolve_system_binary, sanitize_terminal,
+    sanitized_system_command, validate_trusted_system_library, write_file_atomic,
 };
 use crate::ssh::discover_pkcs11_library;
 use libloading::{Library, Symbol};
@@ -36,13 +37,13 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x509_parser::prelude::*;
 use zeroize::Zeroize;
 
-// OpenSSH agent wire protocol message types.
+// OpenSSH agent wire protocol message types (RFC 9987 / draft-miller-ssh-agent).
 const SSH_AGENT_FAILURE: u8 = 5;
 const SSH_AGENT_SUCCESS: u8 = 6;
 const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
@@ -51,12 +52,15 @@ const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
 const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 const SSH_AGENTC_REMOVE_ALL_IDENTITIES: u8 = 19;
 const SSH_AGENTC_LOCK: u8 = 22;
+const SSH_AGENTC_UNLOCK: u8 = 23;
 const SSH_AGENTC_EXTENSION: u8 = 27;
 const SSH_AGENT_EXTENSION_FAILURE: u8 = 28;
 
 const SSH_AGENT_RSA_SHA2_256: u32 = 0x02;
 const SSH_AGENT_RSA_SHA2_512: u32 = 0x04;
 const MAX_AGENT_MSG_LEN: usize = 256 * 1024;
+const AGENT_FRAME_DEADLINE: Duration = Duration::from_secs(10);
+const PIN_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 // PKCS#11 v2.40 constants (LP64 Linux C ABI).
 type CkByte = u8;
@@ -113,7 +117,6 @@ const CKO_PRIVATE_KEY: CkUlong = 0x0000_0003;
 const CKC_X_509: CkUlong = 0x0000_0000;
 
 const CKM_RSA_PKCS: CkMechanismType = 0x0000_0001;
-const CKM_SHA1_RSA_PKCS: CkMechanismType = 0x0000_0006;
 const CKM_SHA256_RSA_PKCS: CkMechanismType = 0x0000_0040;
 const CKM_SHA512_RSA_PKCS: CkMechanismType = 0x0000_0042;
 const CKM_ECDSA: CkMechanismType = 0x0000_1041;
@@ -242,7 +245,14 @@ pub struct AgentSignPrompt {
     pub key_label: String,
     pub token_label: String,
     pub algorithm: String,
+    /// Unverified display hint parsed from peer `/proc/<pid>/cmdline` (never cache authority).
     pub target_host: Option<String>,
+    /// Cryptographically verified OpenSSH `SHA256:...` server hostkey fingerprint from
+    /// `session-bind@openssh.com`, or `None` if the peer did not supply a valid session bind.
+    pub verified_hostkey_fp: Option<String>,
+    /// Human-readable description of parsed RFC 4252 userauth context or honest non-binding note.
+    pub auth_context: Option<String>,
+    /// True only when a cryptographically verified `session-bind@openssh.com` marked forwarding.
     pub is_forwarded: bool,
     pub final_try_warning: bool,
     pub retries_low_warning: bool,
@@ -339,35 +349,27 @@ impl ScopedPinCache {
         }
     }
 
-    fn get_valid(&mut self, scope_key: &str, hostkey_fp: Option<&str>) -> Option<PinBuffer> {
+    fn get_valid(
+        &mut self,
+        scope_key: &str,
+        verified_hostkey_sha256: Option<&str>,
+    ) -> Option<PinBuffer> {
         self.prune_expired();
 
+        // Fail closed: ONLY cryptographically verified `session-bind@openssh.com` connections
+        // may read from or populate the timed PIN cache. Unbound callers (or spoofed argv peers)
+        // ALWAYS trigger a fresh CAC PIN prompt.
+        let fp = verified_hostkey_sha256?;
         let entry = self.entries.get_mut(scope_key)?;
-        // Fail closed on hostkey binding:
-        // - If the cached entry was bound to a hostkey, an unbound request (`None`) or a
-        //   different hostkey MUST NOT reuse it.
-        // - If a cached entry was unbound (`None`) and a later request supplies a hostkey,
-        //   allow binding ONLY on the same host scope (initial SSH login -> remote sudo on
-        //   the same target server) and pin that hostkey for all subsequent checks.
-        match (entry.hostkey_fp.as_deref(), hostkey_fp) {
-            (Some(cached_fp), Some(fp)) => {
-                if cached_fp != fp {
-                    if let Some(mut stale) = self.entries.remove(scope_key) {
-                        stale.pin.scrub();
-                    }
-                    return None;
+        match entry.hostkey_fp.as_deref() {
+            Some(cached_fp) if cached_fp == fp => entry.pin.try_clone().ok(),
+            _ => {
+                if let Some(mut stale) = self.entries.remove(scope_key) {
+                    stale.pin.scrub();
                 }
+                None
             }
-            (Some(_), None) => {
-                // Unbound caller cannot downgrade/reuse a hostkey-bound cache entry.
-                return None;
-            }
-            (None, Some(fp)) => {
-                entry.hostkey_fp = Some(fp.to_string());
-            }
-            (None, None) => {}
         }
-        entry.pin.try_clone().ok()
     }
 
     fn insert(
@@ -895,12 +897,10 @@ impl Pkcs11Module {
                 di.extend_from_slice(&digest);
                 ("rsa-sha2-256", CKM_SHA256_RSA_PKCS, Some(di))
             } else {
-                if is_fips_enabled() {
-                    return Err(SentinelError::Security(
-                        "refusing legacy SHA-1 ssh-rsa signature in FIPS 140-3 mode".into(),
-                    ));
-                }
-                ("ssh-rsa", CKM_SHA1_RSA_PKCS, None)
+                return Err(SentinelError::Security(
+                    "refusing legacy SHA-1 ssh-rsa signature (require rsa-sha2-256 or rsa-sha2-512)"
+                        .into(),
+                ));
             };
 
             let mut mech = CkMechanism {
@@ -1086,6 +1086,49 @@ pub fn extract_ssh_signing_identity_from_x509(
 }
 
 /// Live controllable handle for a running Zero Trust PKCS#11 SSH agent.
+/// Signing backend abstraction so the full OpenSSH agent protocol (`session-bind`, `LOCK`,
+/// `REMOVE_ALL`, caching, stop-race guards) can be tested end-to-end with a software mock
+/// without requiring physical PKCS#11 hardware in CI.
+trait AgentSignerBackend: Send + Sync {
+    fn list_signing_identities(&self) -> Result<Vec<AgentIdentity>>;
+    fn query_token_pin_flags(&self, slot_id: u64) -> (bool, bool, bool);
+    fn sign_with_pin(
+        &self,
+        identity: &AgentIdentity,
+        data: &[u8],
+        flags: u32,
+        pin: &PinBuffer,
+    ) -> Result<(String, Vec<u8>)>;
+}
+
+impl AgentSignerBackend for Mutex<Pkcs11Module> {
+    fn list_signing_identities(&self) -> Result<Vec<AgentIdentity>> {
+        let guard = self
+            .lock()
+            .map_err(|_| SentinelError::Security("PKCS#11 module lock poisoned".into()))?;
+        guard.list_signing_identities()
+    }
+
+    fn query_token_pin_flags(&self, slot_id: u64) -> (bool, bool, bool) {
+        self.lock()
+            .map(|m| m.query_token_pin_flags(slot_id))
+            .unwrap_or((false, false, false))
+    }
+
+    fn sign_with_pin(
+        &self,
+        identity: &AgentIdentity,
+        data: &[u8],
+        flags: u32,
+        pin: &PinBuffer,
+    ) -> Result<(String, Vec<u8>)> {
+        let guard = self
+            .lock()
+            .map_err(|_| SentinelError::Security("PKCS#11 module lock poisoned".into()))?;
+        guard.sign_with_pin(identity, data, flags, pin)
+    }
+}
+
 #[derive(Clone)]
 pub struct ZeroTrustAgentHandle {
     pub socket_path: PathBuf,
@@ -1093,6 +1136,8 @@ pub struct ZeroTrustAgentHandle {
     pin_timeout_secs: Arc<AtomicU64>,
     lock_epoch: Arc<AtomicU64>,
     cached_pins: Arc<Mutex<ScopedPinCache>>,
+    lock_passphrase_hash: Arc<Mutex<Option<[u8; 32]>>>,
+    identities_removed: Arc<AtomicBool>,
     join_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     socket_identity: Option<(u64, u64)>,
 }
@@ -1114,6 +1159,20 @@ impl ZeroTrustAgentHandle {
     /// Return `true` if `stop()` has been called.
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Return `true` if locked via RFC 9987 `SSH_AGENTC_LOCK`.
+    pub fn is_locked(&self) -> bool {
+        self.lock_passphrase_hash
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(true)
+    }
+
+    /// Re-enable hardware identity enumeration after a fresh card re-insertion clears
+    /// a prior `SSH_AGENTC_REMOVE_ALL_IDENTITIES`.
+    pub fn reset_removed_identities(&self) {
+        self.identities_removed.store(false, Ordering::SeqCst);
     }
 
     /// Immediately zeroize and discard all cached per-host `PinBuffer` entries, advancing
@@ -1197,12 +1256,16 @@ pub fn start_zero_trust_agent(
     let pin_timeout_secs = Arc::new(AtomicU64::new(config.pin_timeout_secs));
     let lock_epoch = Arc::new(AtomicU64::new(1));
     let cached_pins = Arc::new(Mutex::new(ScopedPinCache::default()));
+    let lock_passphrase_hash: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let identities_removed = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
 
     let stop_t = Arc::clone(&stop);
     let timeout_t = Arc::clone(&pin_timeout_secs);
     let epoch_t = Arc::clone(&lock_epoch);
     let cache_t = Arc::clone(&cached_pins);
+    let lock_hash_t = Arc::clone(&lock_passphrase_hash);
+    let removed_t = Arc::clone(&identities_removed);
     let sock_for_thread = config.socket_path.clone();
 
     let jh = std::thread::Builder::new()
@@ -1243,8 +1306,8 @@ pub fn start_zero_trust_agent(
                             continue;
                         }
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                         let peer_pid = match verify_peer_uid(&stream) {
                             Ok(pid) => pid,
                             Err(e) => {
@@ -1260,12 +1323,14 @@ pub fn start_zero_trust_agent(
                         active_conns.fetch_add(1, Ordering::SeqCst);
                         let conns_c = Arc::clone(&active_conns);
                         let stop_c = Arc::clone(&stop_t);
-                        let mod_c = Arc::clone(&module);
+                        let mod_c: Arc<dyn AgentSignerBackend> = module.clone();
                         let prompt_c = Arc::clone(&pin_prompt);
                         let ev_c = on_event.clone();
                         let timeout_c = Arc::clone(&timeout_t);
                         let epoch_c = Arc::clone(&epoch_t);
                         let cache_c = Arc::clone(&cache_t);
+                        let lock_hash_c = Arc::clone(&lock_hash_t);
+                        let removed_c = Arc::clone(&removed_t);
                         let audit_c = audit.clone();
                         let sock_c = sock_for_thread.clone();
                         let spawn_res = std::thread::Builder::new()
@@ -1279,8 +1344,19 @@ pub fn start_zero_trust_agent(
                                 }
                                 let _cg = ConnGuard(conns_c);
                                 handle_agent_connection(
-                                    stream, peer_pid, &stop_c, &mod_c, &prompt_c, &ev_c,
-                                    &timeout_c, &epoch_c, &cache_c, &audit_c, &sock_c,
+                                    stream,
+                                    peer_pid,
+                                    &stop_c,
+                                    mod_c.as_ref(),
+                                    &prompt_c,
+                                    &ev_c,
+                                    &timeout_c,
+                                    &epoch_c,
+                                    &cache_c,
+                                    &lock_hash_c,
+                                    &removed_c,
+                                    &audit_c,
+                                    &sock_c,
                                 );
                             });
                         if spawn_res.is_err() {
@@ -1302,6 +1378,8 @@ pub fn start_zero_trust_agent(
         pin_timeout_secs,
         lock_epoch,
         cached_pins,
+        lock_passphrase_hash,
+        identities_removed,
         join_handle: Arc::new(Mutex::new(Some(jh))),
         socket_identity: sock_identity,
     })
@@ -1364,9 +1442,11 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Read one newline-terminated Assuan line directly byte-by-byte without an unzeroized `BufReader`.
+/// Read one newline-terminated Assuan line directly byte-by-byte without an unzeroized `BufReader`,
+/// always scrubbing partial output and the scratch byte on I/O errors.
+#[cfg(test)]
 fn read_assuan_line_raw<R: Read>(reader: &mut R, out: &mut Vec<u8>) -> Result<usize> {
-    out.clear();
+    zeroize_vec_full(out);
     let mut byte = [0u8; 1];
     let mut count = 0usize;
     while count < 2048 {
@@ -1382,22 +1462,97 @@ fn read_assuan_line_raw<R: Read>(reader: &mut R, out: &mut Vec<u8>) -> Result<us
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(SentinelError::Io(e)),
+            Err(e) => {
+                byte.zeroize();
+                zeroize_vec_full(out);
+                return Err(SentinelError::Io(e));
+            }
         }
     }
     byte.zeroize();
     Ok(count)
 }
 
-fn zeroize_vec_full(v: &mut Vec<u8>) {
-    // SAFETY: Wipe entire allocation including popped bytes and spare capacity.
-    let cap = v.capacity();
-    if cap > 0 {
-        unsafe {
-            v.set_len(cap);
+/// Poll an fd with a hard wall-clock deadline before reading an Assuan line so hung prompts
+/// never wedge the agent indefinitely.
+fn read_assuan_line_fd_with_deadline<R: Read + AsRawFd>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<usize> {
+    zeroize_vec_full(out);
+    let fd = reader.as_raw_fd();
+    let mut byte = [0u8; 1];
+    let mut count = 0usize;
+    while count < 2048 {
+        let now = Instant::now();
+        if now >= deadline {
+            byte.zeroize();
+            zeroize_vec_full(out);
+            return Err(SentinelError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "PIN prompt timed out",
+            )));
         }
-        v.zeroize();
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, 500) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: Valid single pollfd pointer for bounded wait.
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            byte.zeroize();
+            zeroize_vec_full(out);
+            return Err(SentinelError::Io(err));
+        }
+        if prc == 0 {
+            continue;
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                count += 1;
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    out.push(byte[0]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                byte.zeroize();
+                zeroize_vec_full(out);
+                return Err(SentinelError::Io(e));
+            }
+        }
     }
+    byte.zeroize();
+    Ok(count)
+}
+
+/// Soundly zeroize both initialized bytes and uninitialized spare capacity of a `Vec<u8>`
+/// without ever calling `set_len(cap)` on uninitialized memory.
+fn zeroize_vec_full(v: &mut Vec<u8>) {
+    v.as_mut_slice().zeroize();
+    for slot in v.spare_capacity_mut() {
+        // SAFETY: `MaybeUninit::as_mut_ptr` points to valid writable backing storage inside
+        // the Vec's allocation; writing zeros via `write_volatile` never creates a reference
+        // to uninitialized memory.
+        unsafe {
+            std::ptr::write_volatile(slot.as_mut_ptr(), 0u8);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
     v.clear();
 }
 
@@ -1459,9 +1614,10 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
         .ok_or_else(|| SentinelError::Io(std::io::Error::other("pinentry missing stdout")))?;
     let mut child_guard = ChildGuard(Some(child));
 
+    let deadline = Instant::now() + PIN_PROMPT_TIMEOUT;
     let mut raw_line = Vec::with_capacity(256);
     // Consume initial greeting ("OK Pleased to meet you").
-    let _ = read_assuan_line_raw(&mut stdout, &mut raw_line)?;
+    let _ = read_assuan_line_fd_with_deadline(&mut stdout, &mut raw_line, deadline)?;
     let greeting_ok = raw_line.starts_with(b"OK");
     zeroize_vec_full(&mut raw_line);
     if !greeting_ok {
@@ -1477,20 +1633,40 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
     } else {
         ""
     };
-    let clean_host = req
+    let clean_fp = req
+        .verified_hostkey_fp
+        .as_deref()
+        .map(|h| truncate_chars(&sanitize_terminal(h), 96));
+    let clean_hint = req
         .target_host
         .as_deref()
-        .map(|h| truncate_chars(&sanitize_terminal(h), 128));
-    let host_phrase = match (&clean_host, req.is_forwarded) {
-        (Some(h), true) => format!(" (FORWARDED via {h})"),
-        (Some(h), false) => format!(" on {h}"),
-        (None, true) => " (FORWARDED remote session)".to_string(),
-        (None, false) => String::new(),
+        .map(|h| truncate_chars(&sanitize_terminal(h), 96));
+    let host_phrase = match (&clean_fp, &clean_hint, req.is_forwarded) {
+        (Some(fp), Some(hint), true) => {
+            format!(" (FORWARDED; verified hostkey {fp}; unverified hint: {hint})")
+        }
+        (Some(fp), None, true) => format!(" (FORWARDED; verified hostkey {fp})"),
+        (Some(fp), Some(hint), false) => {
+            format!(" (verified hostkey {fp}; hint: {hint})")
+        }
+        (Some(fp), None, false) => format!(" (verified hostkey {fp})"),
+        (None, Some(hint), true) => {
+            format!(" (FORWARDED; UNVERIFIED host hint: {hint})")
+        }
+        (None, Some(hint), false) => format!(" (UNVERIFIED host hint: {hint})"),
+        (None, None, true) => " (FORWARDED; unverified host)".to_string(),
+        (None, None, false) => " (unverified caller; no session-bind)".to_string(),
     };
+    let ctx_suffix = req
+        .auth_context
+        .as_deref()
+        .map(|c| format!("\nContext: {}", truncate_chars(&sanitize_terminal(c), 160)))
+        .unwrap_or_default();
     let clean_key = truncate_chars(&sanitize_terminal(&req.key_label), 128);
     let clean_algo = truncate_chars(&sanitize_terminal(&req.algorithm), 48);
-    let desc =
-        format!("Authorize SSH / sudo{host_phrase} with {clean_key} ({clean_algo}).{warn_suffix}");
+    let desc = format!(
+        "Authorize signing{host_phrase} with {clean_key} ({clean_algo}).{ctx_suffix}{warn_suffix}"
+    );
 
     let setup_cmds = [
         "SETTITLE Sentinel".to_string(),
@@ -1503,7 +1679,7 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
     for c in &setup_cmds {
         writeln!(stdin, "{c}")?;
         stdin.flush()?;
-        let _ = read_assuan_line_raw(&mut stdout, &mut raw_line)?;
+        let _ = read_assuan_line_fd_with_deadline(&mut stdout, &mut raw_line, deadline)?;
         let ok = raw_line.starts_with(b"OK");
         zeroize_vec_full(&mut raw_line);
         if !ok {
@@ -1519,7 +1695,14 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
     let mut locked_pin = PinBuffer::new_locked_capacity(128)?;
     let mut got_data = false;
     loop {
-        let n = read_assuan_line_raw(&mut stdout, &mut raw_line)?;
+        let n = match read_assuan_line_fd_with_deadline(&mut stdout, &mut raw_line, deadline) {
+            Ok(n) => n,
+            Err(e) => {
+                zeroize_vec_full(&mut raw_line);
+                locked_pin.scrub();
+                return Err(e);
+            }
+        };
         if n == 0 {
             zeroize_vec_full(&mut raw_line);
             break;
@@ -1529,7 +1712,11 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
             zeroize_vec_full(&mut raw_line);
             for &b in &unescaped {
                 if locked_pin.push_byte(b).is_err() {
-                    break;
+                    zeroize_vec_full(&mut unescaped);
+                    locked_pin.scrub();
+                    return Err(SentinelError::InvalidInput(
+                        "PIN input exceeds maximum supported length".into(),
+                    ));
                 }
             }
             got_data = !locked_pin.is_empty();
@@ -1657,8 +1844,9 @@ pub fn default_cli_pin_prompt() -> PinPromptFn {
                 zeroize_vec_full(&mut raw);
                 return Ok(None);
             }
-            let pin = PinBuffer::try_from_bytes(&raw)?;
+            let pin_res = PinBuffer::try_from_bytes(&raw);
             zeroize_vec_full(&mut raw);
+            let pin = pin_res?;
             return Ok(Some(pin));
         }
 
@@ -1805,65 +1993,199 @@ fn handle_agent_connection(
     mut stream: UnixStream,
     peer_pid: i32,
     stop: &Arc<AtomicBool>,
-    module: &Arc<Mutex<Pkcs11Module>>,
+    backend: &dyn AgentSignerBackend,
     pin_prompt: &PinPromptFn,
     on_event: &Option<ActivityEventFn>,
     pin_timeout_secs: &Arc<AtomicU64>,
     lock_epoch: &Arc<AtomicU64>,
     cached_pins: &Arc<Mutex<ScopedPinCache>>,
+    lock_passphrase_hash: &Arc<Mutex<Option<[u8; 32]>>>,
+    identities_removed: &Arc<AtomicBool>,
     audit: &AuditSink,
     socket_path: &Path,
 ) {
-    let peer_target = resolve_peer_ssh_target(peer_pid);
-    let mut bound_hostkey_fp: Option<String> = None;
-    let mut is_forwarded = false;
+    let peer_target_hint = resolve_peer_ssh_target(peer_pid);
+    let mut verified_bind: Option<VerifiedSessionBind> = None;
 
     while !stop.load(Ordering::SeqCst) {
-        let Ok((msg_type, payload)) = read_agent_message(&mut stream) else {
+        let Ok((msg_type, payload)) =
+            read_agent_message_with_deadline(&mut stream, stop, AGENT_FRAME_DEADLINE)
+        else {
             break;
         };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let is_locked = lock_passphrase_hash
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(true);
+
         let reply = match msg_type {
             SSH_AGENTC_REQUEST_IDENTITIES => {
-                let ids = module
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.list_signing_identities().ok())
-                    .unwrap_or_default();
-                encode_identities_answer(&ids)
+                if is_locked || identities_removed.load(Ordering::SeqCst) {
+                    encode_identities_answer(&[])
+                } else {
+                    let ids = backend.list_signing_identities().unwrap_or_default();
+                    encode_identities_answer(&ids)
+                }
             }
             SSH_AGENTC_EXTENSION => {
-                if let Some((fp, fwd)) = parse_session_bind_extension(&payload) {
-                    // Reject silent mid-connection rebinding to a different hostkey.
-                    if bound_hostkey_fp.is_none() {
-                        bound_hostkey_fp = Some(fp);
-                        is_forwarded = fwd;
-                    } else if fwd {
-                        is_forwarded = true;
+                let mut pos = 0usize;
+                let ext_name = read_ssh_string(&payload, &mut pos).ok();
+                if ext_name == Some(b"session-bind@openssh.com") {
+                    match verify_session_bind_extension(&payload) {
+                        Ok(bind) => {
+                            if let Some(prev) = &mut verified_bind {
+                                if prev.hostkey_sha256 != bind.hostkey_sha256 {
+                                    audit.record_outcome_safe(
+                                        "agent.session_bind",
+                                        AuditPhase::Denied,
+                                        &socket_path.to_string_lossy(),
+                                        &format!(
+                                            "peer_pid={peer_pid} attempted mid-connection hostkey rebind"
+                                        ),
+                                    );
+                                    vec![SSH_AGENT_EXTENSION_FAILURE]
+                                } else {
+                                    if bind.is_forwarding {
+                                        prev.is_forwarding = true;
+                                    }
+                                    vec![SSH_AGENT_SUCCESS]
+                                }
+                            } else {
+                                audit.record_outcome_safe(
+                                    "agent.session_bind",
+                                    AuditPhase::Completed,
+                                    &socket_path.to_string_lossy(),
+                                    &format!(
+                                        "peer_pid={peer_pid} verified session-bind hostkey={} forwarded={}",
+                                        bind.ssh_fingerprint, bind.is_forwarding
+                                    ),
+                                );
+                                verified_bind = Some(bind);
+                                vec![SSH_AGENT_SUCCESS]
+                            }
+                        }
+                        Err(reason) => {
+                            audit.record_outcome_safe(
+                                "agent.session_bind",
+                                AuditPhase::Denied,
+                                &socket_path.to_string_lossy(),
+                                &format!(
+                                    "peer_pid={peer_pid} rejected session-bind@openssh.com: {reason}"
+                                ),
+                            );
+                            vec![SSH_AGENT_EXTENSION_FAILURE]
+                        }
+                    }
+                } else {
+                    vec![SSH_AGENT_EXTENSION_FAILURE]
+                }
+            }
+            SSH_AGENTC_SIGN_REQUEST => {
+                if is_locked || identities_removed.load(Ordering::SeqCst) {
+                    vec![SSH_AGENT_FAILURE]
+                } else {
+                    handle_sign_request(
+                        &payload,
+                        peer_pid,
+                        peer_target_hint.as_deref(),
+                        verified_bind.as_ref(),
+                        stop,
+                        backend,
+                        pin_prompt,
+                        on_event,
+                        pin_timeout_secs,
+                        lock_epoch,
+                        cached_pins,
+                        lock_passphrase_hash,
+                        audit,
+                        socket_path,
+                    )
+                }
+            }
+            SSH_AGENTC_LOCK => {
+                if is_locked {
+                    vec![SSH_AGENT_FAILURE]
+                } else {
+                    let mut pos = 0usize;
+                    let pass_res = read_ssh_string(&payload, &mut pos);
+                    match pass_res.and_then(sha256_bytes) {
+                        Ok(hash) => {
+                            lock_epoch.fetch_add(1, Ordering::SeqCst);
+                            if let Ok(mut guard) = cached_pins.lock() {
+                                guard.clear_all();
+                            }
+                            if let Ok(mut lg) = lock_passphrase_hash.lock() {
+                                *lg = Some(hash);
+                            }
+                            audit.record_outcome_safe(
+                                "agent.lock",
+                                AuditPhase::Completed,
+                                &socket_path.to_string_lossy(),
+                                &format!("peer_pid={peer_pid} locked agent via SSH_AGENTC_LOCK"),
+                            );
+                            vec![SSH_AGENT_SUCCESS]
+                        }
+                        Err(_) => vec![SSH_AGENT_FAILURE],
                     }
                 }
-                vec![SSH_AGENT_EXTENSION_FAILURE]
             }
-            SSH_AGENTC_SIGN_REQUEST => handle_sign_request(
-                &payload,
-                peer_pid,
-                peer_target.as_deref(),
-                bound_hostkey_fp.as_deref(),
-                is_forwarded,
-                module,
-                pin_prompt,
-                on_event,
-                pin_timeout_secs,
-                lock_epoch,
-                cached_pins,
-                audit,
-                socket_path,
-            ),
-            SSH_AGENTC_LOCK | SSH_AGENTC_REMOVE_ALL_IDENTITIES => {
-                lock_epoch.fetch_add(1, Ordering::SeqCst);
-                if let Ok(mut guard) = cached_pins.lock() {
-                    guard.clear_all();
+            SSH_AGENTC_UNLOCK => {
+                let mut pos = 0usize;
+                match read_ssh_string(&payload, &mut pos).and_then(sha256_bytes) {
+                    Ok(candidate) => {
+                        let unlocked = lock_passphrase_hash
+                            .lock()
+                            .ok()
+                            .and_then(|mut lg| {
+                                let stored = (*lg)?;
+                                if constant_time_eq(&stored, &candidate) {
+                                    *lg = None;
+                                    Some(true)
+                                } else {
+                                    Some(false)
+                                }
+                            })
+                            .unwrap_or(false);
+                        if unlocked {
+                            identities_removed.store(false, Ordering::SeqCst);
+                            audit.record_outcome_safe(
+                                "agent.unlock",
+                                AuditPhase::Completed,
+                                &socket_path.to_string_lossy(),
+                                &format!(
+                                    "peer_pid={peer_pid} unlocked agent via SSH_AGENTC_UNLOCK"
+                                ),
+                            );
+                            vec![SSH_AGENT_SUCCESS]
+                        } else {
+                            vec![SSH_AGENT_FAILURE]
+                        }
+                    }
+                    Err(_) => vec![SSH_AGENT_FAILURE],
                 }
-                vec![SSH_AGENT_SUCCESS]
+            }
+            SSH_AGENTC_REMOVE_ALL_IDENTITIES => {
+                if is_locked {
+                    vec![SSH_AGENT_FAILURE]
+                } else {
+                    lock_epoch.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut guard) = cached_pins.lock() {
+                        guard.clear_all();
+                    }
+                    identities_removed.store(true, Ordering::SeqCst);
+                    audit.record_outcome_safe(
+                        "agent.remove_all",
+                        AuditPhase::Completed,
+                        &socket_path.to_string_lossy(),
+                        &format!(
+                            "peer_pid={peer_pid} removed agent identities via SSH_AGENTC_REMOVE_ALL_IDENTITIES"
+                        ),
+                    );
+                    vec![SSH_AGENT_SUCCESS]
+                }
             }
             _ => vec![SSH_AGENT_FAILURE],
         };
@@ -2032,75 +2354,401 @@ fn normalize_target_host(raw: &str) -> String {
     truncate_chars(&sanitize_terminal(cleaned.trim()).to_ascii_lowercase(), 128)
 }
 
-/// Parse OpenSSH `session-bind@openssh.com` extension payload, returning the full 64-hex
-/// SHA-256 digest of the server hostkey blob and whether this channel is forwarded (`is_forwarding`).
-fn parse_session_bind_extension(payload: &[u8]) -> Option<(String, bool)> {
-    let mut pos = 0usize;
-    let ext_name = read_ssh_string(payload, &mut pos).ok()?;
-    if ext_name != b"session-bind@openssh.com" {
-        return None;
-    }
-    let hostkey_blob = read_ssh_string(payload, &mut pos).ok()?;
-    if hostkey_blob.is_empty() {
-        return None;
-    }
-    // Consume session_identifier and signature strings per PROTOCOL.agent.
-    let _session_id = read_ssh_string(payload, &mut pos).ok()?;
-    let _signature = read_ssh_string(payload, &mut pos).ok()?;
-    let is_forwarding = payload.get(pos).map(|&b| b != 0).unwrap_or(false);
-    let digest = sha256_hex(hostkey_blob).ok()?;
-    Some((digest, is_forwarding))
+/// Cryptographically verified OpenSSH `session-bind@openssh.com` binding state.
+#[derive(Debug, Clone)]
+struct VerifiedSessionBind {
+    hostkey_sha256: String,
+    ssh_fingerprint: String,
+    session_id: Vec<u8>,
+    is_forwarding: bool,
 }
 
-fn build_pin_cache_scope(
-    token_serial: &str,
-    peer_target: Option<&str>,
-    bound_hostkey_fp: Option<&str>,
-    peer_pid: i32,
-) -> String {
-    let scope = if let Some(h) = peer_target {
-        format!("host:{h}")
-    } else if let Some(fp) = bound_hostkey_fp {
-        format!("hostkey:{fp}")
+fn encode_base64_standard(data: &[u8], pad: bool) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    let mut chunks = data.chunks_exact(3);
+    for c in chunks.by_ref() {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let n = (rem[0] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if pad {
+            out.push('=');
+            out.push('=');
+        }
+    } else if rem.len() == 2 {
+        let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        if pad {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn der_push_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xFFFF {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xFF) as u8);
     } else {
-        format!("pid:{peer_pid}")
+        out.push(0x83);
+        out.push((len >> 16) as u8);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+    }
+}
+
+fn der_wrap_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.push(tag);
+    der_push_len(&mut out, body.len());
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_encode_unsigned_int(raw: &[u8]) -> Vec<u8> {
+    let trimmed = raw
+        .iter()
+        .position(|&b| b != 0)
+        .map(|i| &raw[i..])
+        .unwrap_or(&[]);
+    let mut body = Vec::with_capacity(trimmed.len() + 1);
+    if trimmed.is_empty() {
+        body.push(0x00);
+    } else {
+        if (trimmed[0] & 0x80) != 0 {
+            body.push(0x00);
+        }
+        body.extend_from_slice(trimmed);
+    }
+    der_wrap_tlv(0x02, &body)
+}
+
+fn der_to_spki_pem(der: &[u8]) -> String {
+    let b64 = encode_base64_standard(der, true);
+    let mut pem = String::with_capacity(b64.len() + 80);
+    pem.push_str("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            pem.push_str(line);
+            pem.push('\n');
+        }
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    pem
+}
+
+/// Verify an OpenSSH `session-bind@openssh.com` extension cryptographically per PROTOCOL.agent
+/// using `/usr/bin/openssl` (supports `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, and
+/// `ssh-rsa` with `rsa-sha2-256`/`rsa-sha2-512`; rejects forged signatures and legacy SHA-1).
+fn verify_session_bind_extension(
+    payload: &[u8],
+) -> std::result::Result<VerifiedSessionBind, String> {
+    let mut pos = 0usize;
+    let ext_name = read_ssh_string(payload, &mut pos).map_err(|e| e.to_string())?;
+    if ext_name != b"session-bind@openssh.com" {
+        return Err("not session-bind@openssh.com".into());
+    }
+    let hostkey_blob = read_ssh_string(payload, &mut pos).map_err(|e| e.to_string())?;
+    let session_id = read_ssh_string(payload, &mut pos).map_err(|e| e.to_string())?;
+    let signature_blob = read_ssh_string(payload, &mut pos).map_err(|e| e.to_string())?;
+    let is_forwarding = payload
+        .get(pos)
+        .map(|&b| b != 0)
+        .ok_or_else(|| "missing is_forwarding byte".to_string())?;
+    if hostkey_blob.is_empty() || session_id.is_empty() || session_id.len() > 128 {
+        return Err("invalid hostkey or session_id length".into());
+    }
+
+    let mut hk_pos = 0usize;
+    let key_type = read_ssh_string(hostkey_blob, &mut hk_pos).map_err(|e| e.to_string())?;
+    let mut sig_pos = 0usize;
+    let sig_type = read_ssh_string(signature_blob, &mut sig_pos).map_err(|e| e.to_string())?;
+    let sig_raw = read_ssh_string(signature_blob, &mut sig_pos).map_err(|e| e.to_string())?;
+
+    let openssl = resolve_system_binary(&["/usr/bin/openssl"]).map_err(|e| e.to_string())?;
+    let tmp = PrivateTempDir::new("sentinel-sessbind").map_err(|e| e.to_string())?;
+    let msg_path = tmp.path().join("session_id.bin");
+    let sig_path = tmp.path().join("sig.bin");
+    write_file_atomic(&msg_path, session_id, 0o600).map_err(|e| e.to_string())?;
+
+    let verified = match key_type {
+        b"ssh-ed25519" => {
+            if sig_type != b"ssh-ed25519" || sig_raw.len() != 64 {
+                return Err("invalid ed25519 session-bind signature format".into());
+            }
+            let pub_bytes =
+                read_ssh_string(hostkey_blob, &mut hk_pos).map_err(|e| e.to_string())?;
+            if pub_bytes.len() != 32 {
+                return Err("invalid ed25519 hostkey length".into());
+            }
+            const ED25519_SPKI_HDR: &[u8] = &[
+                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+            ];
+            let mut spki = Vec::with_capacity(44);
+            spki.extend_from_slice(ED25519_SPKI_HDR);
+            spki.extend_from_slice(pub_bytes);
+            let pub_path = tmp.path().join("pub.der");
+            write_file_atomic(&pub_path, &spki, 0o600).map_err(|e| e.to_string())?;
+            write_file_atomic(&sig_path, sig_raw, 0o600).map_err(|e| e.to_string())?;
+
+            let out = sanitized_system_command(&openssl)
+                .args(["pkeyutl", "-verify", "-pubin", "-inkey"])
+                .arg(&pub_path)
+                .args(["-keyform", "DER", "-rawin", "-in"])
+                .arg(&msg_path)
+                .arg("-sigfile")
+                .arg(&sig_path)
+                .output()
+                .map_err(|e| e.to_string())?;
+            out.status.success()
+        }
+        b"ecdsa-sha2-nistp256" | b"ecdsa-sha2-nistp384" | b"ecdsa-sha2-nistp521" => {
+            if sig_type != key_type {
+                return Err("ecdsa signature type mismatch".into());
+            }
+            let curve_name =
+                read_ssh_string(hostkey_blob, &mut hk_pos).map_err(|e| e.to_string())?;
+            let ec_point = read_ssh_string(hostkey_blob, &mut hk_pos).map_err(|e| e.to_string())?;
+            let (hdr, expected_curve, expected_pt_len, digest_flag): (&[u8], &[u8], usize, &str) =
+                match key_type {
+                    b"ecdsa-sha2-nistp256" => (
+                        &[
+                            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+                            0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
+                            0x42, 0x00,
+                        ],
+                        b"nistp256",
+                        65,
+                        "-sha256",
+                    ),
+                    b"ecdsa-sha2-nistp384" => (
+                        &[
+                            0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+                            0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+                        ],
+                        b"nistp384",
+                        97,
+                        "-sha384",
+                    ),
+                    _ => (
+                        &[
+                            0x30, 0x81, 0x9b, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+                            0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23, 0x03, 0x81, 0x86,
+                            0x00,
+                        ],
+                        b"nistp521",
+                        133,
+                        "-sha512",
+                    ),
+                };
+            if curve_name != expected_curve || ec_point.len() != expected_pt_len {
+                return Err("ecdsa curve or point length mismatch".into());
+            }
+            let mut rs_pos = 0usize;
+            let r_raw = read_ssh_string(sig_raw, &mut rs_pos).map_err(|e| e.to_string())?;
+            let s_raw = read_ssh_string(sig_raw, &mut rs_pos).map_err(|e| e.to_string())?;
+            let mut seq_body = Vec::with_capacity(r_raw.len() + s_raw.len() + 12);
+            seq_body.extend_from_slice(&der_encode_unsigned_int(r_raw));
+            seq_body.extend_from_slice(&der_encode_unsigned_int(s_raw));
+            let der_sig = der_wrap_tlv(0x30, &seq_body);
+
+            let mut spki = Vec::with_capacity(hdr.len() + ec_point.len());
+            spki.extend_from_slice(hdr);
+            spki.extend_from_slice(ec_point);
+            let pub_path = tmp.path().join("pub.pem");
+            write_file_atomic(&pub_path, der_to_spki_pem(&spki).as_bytes(), 0o600)
+                .map_err(|e| e.to_string())?;
+            write_file_atomic(&sig_path, &der_sig, 0o600).map_err(|e| e.to_string())?;
+
+            let out = sanitized_system_command(&openssl)
+                .args(["dgst", digest_flag, "-verify"])
+                .arg(&pub_path)
+                .arg("-signature")
+                .arg(&sig_path)
+                .arg(&msg_path)
+                .output()
+                .map_err(|e| e.to_string())?;
+            out.status.success()
+        }
+        b"ssh-rsa" => {
+            let digest_flag = match sig_type {
+                b"rsa-sha2-256" => "-sha256",
+                b"rsa-sha2-512" => "-sha512",
+                _ => {
+                    return Err("refusing non-SHA2 RSA session-bind signature algorithm".into());
+                }
+            };
+            let e_raw = read_ssh_string(hostkey_blob, &mut hk_pos).map_err(|e| e.to_string())?;
+            let n_raw = read_ssh_string(hostkey_blob, &mut hk_pos).map_err(|e| e.to_string())?;
+            let n_trimmed = n_raw
+                .iter()
+                .position(|&b| b != 0)
+                .map(|i| &n_raw[i..])
+                .unwrap_or(&[]);
+            if n_trimmed.len() < 256 {
+                return Err("refusing RSA hostkey shorter than 2048 bits".into());
+            }
+            let mut rsa_body = Vec::with_capacity(n_raw.len() + e_raw.len() + 16);
+            rsa_body.extend_from_slice(&der_encode_unsigned_int(n_raw));
+            rsa_body.extend_from_slice(&der_encode_unsigned_int(e_raw));
+            let rsa_pub_seq = der_wrap_tlv(0x30, &rsa_body);
+            let mut bitstr = Vec::with_capacity(rsa_pub_seq.len() + 1);
+            bitstr.push(0x00);
+            bitstr.extend_from_slice(&rsa_pub_seq);
+            let rsa_bitstr = der_wrap_tlv(0x03, &bitstr);
+            const RSA_ALG_ID: &[u8] = &[
+                0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
+                0x00,
+            ];
+            let mut spki_body = Vec::with_capacity(RSA_ALG_ID.len() + rsa_bitstr.len());
+            spki_body.extend_from_slice(RSA_ALG_ID);
+            spki_body.extend_from_slice(&rsa_bitstr);
+            let spki = der_wrap_tlv(0x30, &spki_body);
+
+            let pub_path = tmp.path().join("pub.pem");
+            write_file_atomic(&pub_path, der_to_spki_pem(&spki).as_bytes(), 0o600)
+                .map_err(|e| e.to_string())?;
+            write_file_atomic(&sig_path, sig_raw, 0o600).map_err(|e| e.to_string())?;
+
+            let out = sanitized_system_command(&openssl)
+                .args(["dgst", digest_flag, "-verify"])
+                .arg(&pub_path)
+                .arg("-signature")
+                .arg(&sig_path)
+                .arg(&msg_path)
+                .output()
+                .map_err(|e| e.to_string())?;
+            out.status.success()
+        }
+        _ => return Err("unsupported session-bind hostkey algorithm".into()),
     };
-    format!("{token_serial}::{scope}")
+
+    if !verified {
+        return Err("cryptographic signature verification failed".into());
+    }
+
+    let raw_sha = sha256_bytes(hostkey_blob).map_err(|e| e.to_string())?;
+    let hostkey_sha256 = crate::fips::encode_hex_lower(&raw_sha);
+    let ssh_fingerprint = format!("SHA256:{}", encode_base64_standard(&raw_sha, false));
+    Ok(VerifiedSessionBind {
+        hostkey_sha256,
+        ssh_fingerprint,
+        session_id: session_id.to_vec(),
+        is_forwarding,
+    })
+}
+
+/// Best-effort RFC 4252 userauth sign-data parser so PIN prompts describe what is being signed
+/// honestly (or state clearly when a payload is a generic remote sudo / non-userauth challenge).
+fn describe_sign_request_context(
+    data: &[u8],
+    verified_bind: Option<&VerifiedSessionBind>,
+) -> String {
+    let mut pos = 0usize;
+    let parsed = (|| -> Result<(Vec<u8>, String, String)> {
+        let sess_id = read_ssh_string(data, &mut pos)?.to_vec();
+        if data.get(pos).copied() != Some(50) {
+            return Err(SentinelError::InvalidInput(
+                "not SSH_MSG_USERAUTH_REQUEST".into(),
+            ));
+        }
+        pos += 1;
+        let user = String::from_utf8_lossy(read_ssh_string(data, &mut pos)?).to_string();
+        let service = String::from_utf8_lossy(read_ssh_string(data, &mut pos)?).to_string();
+        let method = read_ssh_string(data, &mut pos)?;
+        if method != b"publickey" || data.get(pos).copied() != Some(1) {
+            return Err(SentinelError::InvalidInput("not publickey auth".into()));
+        }
+        Ok((
+            sess_id,
+            sanitize_terminal(&user),
+            sanitize_terminal(&service),
+        ))
+    })();
+
+    match (parsed, verified_bind) {
+        (Ok((sess_id, user, service)), Some(bind)) => {
+            if sess_id == bind.session_id {
+                format!("SSH {service} login as '{user}' (session-bound)")
+            } else {
+                format!(
+                    "Forwarded SSH {service} login as '{user}' (different remote session; agent cannot bind command)"
+                )
+            }
+        }
+        (Ok((_, user, service)), None) => {
+            format!("SSH {service} login as '{user}' (no verified session-bind)")
+        }
+        (Err(_), Some(bind)) if bind.is_forwarding => {
+            "Remote sudo or non-userauth challenge on forwarded channel (command not cryptographically bound)"
+                .to_string()
+        }
+        (Err(_), _) => {
+            "Generic signing challenge (host/command not cryptographically bound by SSH agent protocol)"
+                .to_string()
+        }
+    }
+}
+
+/// Build a PIN cache scope key STRICTLY from a cryptographically verified `session-bind`
+/// hostkey and forwarding state. Never derives cache scope from `/proc/<pid>/cmdline`.
+fn build_verified_pin_cache_scope(
+    token_serial: &str,
+    verified_bind: &VerifiedSessionBind,
+) -> String {
+    format!(
+        "{token_serial}::verified:{}::fwd={}",
+        verified_bind.hostkey_sha256, verified_bind.is_forwarding
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_sign_request(
     payload: &[u8],
     peer_pid: i32,
-    peer_target: Option<&str>,
-    bound_hostkey_fp: Option<&str>,
-    is_forwarded: bool,
-    module: &Arc<Mutex<Pkcs11Module>>,
+    peer_target_hint: Option<&str>,
+    verified_bind: Option<&VerifiedSessionBind>,
+    stop: &Arc<AtomicBool>,
+    backend: &dyn AgentSignerBackend,
     pin_prompt: &PinPromptFn,
     on_event: &Option<ActivityEventFn>,
     pin_timeout_secs: &Arc<AtomicU64>,
     lock_epoch: &Arc<AtomicU64>,
     cached_pins: &Arc<Mutex<ScopedPinCache>>,
+    lock_passphrase_hash: &Arc<Mutex<Option<[u8; 32]>>>,
     audit: &AuditSink,
     socket_path: &Path,
 ) -> Vec<u8> {
+    if stop.load(Ordering::SeqCst) {
+        return vec![SSH_AGENT_FAILURE];
+    }
     let Ok((key_blob, data, flags)) = parse_sign_request(payload) else {
         return vec![SSH_AGENT_FAILURE];
     };
 
-    let (identity, locked, final_try, low_try) = {
-        let Ok(m) = module.lock() else {
-            return vec![SSH_AGENT_FAILURE];
-        };
-        let Ok(ids) = m.list_signing_identities() else {
-            return vec![SSH_AGENT_FAILURE];
-        };
-        let Some(found) = ids.into_iter().find(|id| id.key_blob == key_blob) else {
-            return vec![SSH_AGENT_FAILURE];
-        };
-        let (locked, final_try, low_try) = m.query_token_pin_flags(found.slot_id);
-        (found, locked, final_try, low_try)
+    let Ok(ids) = backend.list_signing_identities() else {
+        return vec![SSH_AGENT_FAILURE];
     };
+    let Some(identity) = ids.into_iter().find(|id| id.key_blob == key_blob) else {
+        return vec![SSH_AGENT_FAILURE];
+    };
+    let (locked, final_try, low_try) = backend.query_token_pin_flags(identity.slot_id);
 
     let algo_label = if identity.key_type == "ssh-rsa" {
         if (flags & SSH_AGENT_RSA_SHA2_512) != 0 {
@@ -2108,21 +2756,33 @@ fn handle_sign_request(
         } else if (flags & SSH_AGENT_RSA_SHA2_256) != 0 {
             "rsa-sha2-256"
         } else {
-            "ssh-rsa"
+            emit_event(
+                on_event,
+                "sign",
+                &identity.comment,
+                "ssh-rsa",
+                "DENIED",
+                "Refused legacy SHA-1 ssh-rsa request",
+            );
+            audit.record_outcome_safe(
+                "agent.sign",
+                AuditPhase::Denied,
+                &socket_path.to_string_lossy(),
+                "refused legacy SHA-1 ssh-rsa signature request",
+            );
+            return vec![SSH_AGENT_FAILURE];
         }
     } else {
         identity.key_type.as_str()
     };
 
-    let host_label = peer_target
-        .map(ToString::to_string)
-        .or_else(|| bound_hostkey_fp.map(|fp| format!("hostkey:{}", &fp[..fp.len().min(16)])));
-    let scope_key = build_pin_cache_scope(
-        &identity.token_serial,
-        peer_target,
-        bound_hostkey_fp,
-        peer_pid,
-    );
+    let is_forwarded = verified_bind.map(|b| b.is_forwarding).unwrap_or(false);
+    let verified_fp_display = verified_bind.map(|b| b.ssh_fingerprint.clone());
+    let auth_context = describe_sign_request_context(&data, verified_bind);
+    let audit_target_label = verified_fp_display
+        .as_deref()
+        .or(peer_target_hint)
+        .unwrap_or("unverified");
 
     if locked {
         emit_event(
@@ -2144,15 +2804,20 @@ fn handle_sign_request(
 
     let pre_epoch = lock_epoch.load(Ordering::SeqCst);
     let timeout_secs = pin_timeout_secs.load(Ordering::SeqCst);
+    let cache_scope_opt =
+        verified_bind.map(|b| build_verified_pin_cache_scope(&identity.token_serial, b));
     let mut from_cache = false;
     let pin_opt: Option<PinBuffer> = if timeout_secs > 0 {
-        cached_pins
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.get_valid(&scope_key, bound_hostkey_fp))
-            .inspect(|_| {
-                from_cache = true;
-            })
+        match (verified_bind, cache_scope_opt.as_deref()) {
+            (Some(bind), Some(scope_key)) => cached_pins
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.get_valid(scope_key, Some(&bind.hostkey_sha256)))
+                .inspect(|_| {
+                    from_cache = true;
+                }),
+            _ => None,
+        }
     } else {
         None
     };
@@ -2164,7 +2829,9 @@ fn handle_sign_request(
                 key_label: identity.comment.clone(),
                 token_label: identity.token_label.clone(),
                 algorithm: algo_label.to_string(),
-                target_host: host_label.clone(),
+                target_host: peer_target_hint.map(ToString::to_string),
+                verified_hostkey_fp: verified_fp_display.clone(),
+                auth_context: Some(auth_context.clone()),
                 is_forwarded,
                 final_try_warning: final_try,
                 retries_low_warning: low_try,
@@ -2173,24 +2840,20 @@ fn handle_sign_request(
             match (pin_prompt)(&prompt_req) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
-                    let target_suffix = host_label
-                        .as_deref()
-                        .map(|h| format!(" ({h})"))
-                        .unwrap_or_default();
                     emit_event(
                         on_event,
                         "sign",
                         &identity.comment,
                         algo_label,
                         "DENIED",
-                        &format!("User cancelled PIN prompt{target_suffix}"),
+                        &format!("User cancelled PIN prompt ({audit_target_label})"),
                     );
                     audit.record_outcome_safe(
                         "agent.sign",
                         AuditPhase::Denied,
                         &socket_path.to_string_lossy(),
                         &format!(
-                            "user denied sign request for {}{target_suffix}",
+                            "user denied sign request for {} (target={audit_target_label})",
                             identity.comment
                         ),
                     );
@@ -2211,28 +2874,62 @@ fn handle_sign_request(
         }
     };
 
-    let sign_res = {
-        let Ok(m) = module.lock() else {
-            return vec![SSH_AGENT_FAILURE];
-        };
-        m.sign_with_pin(&identity, &data, flags, &pin)
-    };
+    // Guard against stop/lock occurring while a prompt or cached-PIN clone was in flight.
+    let agent_locked_now = lock_passphrase_hash
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(true);
+    if stop.load(Ordering::SeqCst)
+        || agent_locked_now
+        || (from_cache && lock_epoch.load(Ordering::SeqCst) != pre_epoch)
+    {
+        drop(pin);
+        audit.record_outcome_safe(
+            "agent.sign",
+            AuditPhase::Denied,
+            &socket_path.to_string_lossy(),
+            "aborted in-flight sign request because agent stopped or locked",
+        );
+        return vec![SSH_AGENT_FAILURE];
+    }
+
+    if !pin.is_mlocked() {
+        eprintln!(
+            "sentinel: WARNING: mlock failed for PinBuffer (check RLIMIT_MEMLOCK); PIN memory may be pageable"
+        );
+    }
+
+    audit.record_outcome_safe(
+        "agent.sign",
+        AuditPhase::Intent,
+        &socket_path.to_string_lossy(),
+        &format!(
+            "sign intent for {} ({algo_label}, target={audit_target_label}, verified={}, forwarded={is_forwarded}, cached={from_cache}, mlocked={})",
+            identity.comment,
+            verified_bind.is_some(),
+            pin.is_mlocked()
+        ),
+    );
+
+    let sign_res = backend.sign_with_pin(&identity, &data, flags, &pin);
 
     match sign_res {
         Ok((algo_name, sig_bytes)) => {
-            // Re-check timeout and lock_epoch under the cache lock to prevent post-lock or
-            // post-card-removal TOCTOU caching races.
+            // Only cache PINs for cryptographically verified session-bind connections when
+            // timeout > 0 and no lock/stop happened while signing.
             let current_timeout = pin_timeout_secs.load(Ordering::SeqCst);
-            if current_timeout > 0 && !from_cache {
-                if let Ok(mut guard) = cached_pins.lock() {
-                    if lock_epoch.load(Ordering::SeqCst) == pre_epoch {
-                        if let Ok(cloned) = pin.try_clone() {
-                            guard.insert(
-                                scope_key.clone(),
-                                cloned,
-                                bound_hostkey_fp.map(ToString::to_string),
-                                Instant::now() + Duration::from_secs(current_timeout),
-                            );
+            if current_timeout > 0 && !from_cache && !stop.load(Ordering::SeqCst) {
+                if let (Some(bind), Some(scope_key)) = (verified_bind, cache_scope_opt.as_ref()) {
+                    if let Ok(mut guard) = cached_pins.lock() {
+                        if lock_epoch.load(Ordering::SeqCst) == pre_epoch {
+                            if let Ok(cloned) = pin.try_clone() {
+                                guard.insert(
+                                    scope_key.clone(),
+                                    cloned,
+                                    Some(bind.hostkey_sha256.clone()),
+                                    Instant::now() + Duration::from_secs(current_timeout),
+                                );
+                            }
                         }
                     }
                 }
@@ -2240,14 +2937,12 @@ fn handle_sign_request(
             drop(pin);
 
             let fwd_tag = if is_forwarded { "[FORWARDED] " } else { "" };
-            let target_prefix = host_label
-                .as_deref()
-                .map(|h| format!("{fwd_tag}{h} - "))
-                .unwrap_or_else(|| fwd_tag.to_string());
             let detail = if from_cache {
-                format!("{target_prefix}Approved via host timer ({current_timeout}s)")
+                format!(
+                    "{fwd_tag}{audit_target_label} - Approved via verified hostkey timer ({current_timeout}s)"
+                )
             } else {
-                format!("{target_prefix}Approved via fresh CAC PIN")
+                format!("{fwd_tag}{audit_target_label} - Approved via fresh CAC PIN")
             };
             emit_event(
                 on_event,
@@ -2262,9 +2957,9 @@ fn handle_sign_request(
                 AuditPhase::Completed,
                 &socket_path.to_string_lossy(),
                 &format!(
-                    "signed SSH challenge using {} ({algo_name}, target={}, forwarded={is_forwarded}, cached={from_cache})",
+                    "signed SSH challenge using {} ({algo_name}, target={audit_target_label}, verified={}, forwarded={is_forwarded}, cached={from_cache})",
                     identity.comment,
-                    host_label.as_deref().unwrap_or("unknown")
+                    verified_bind.is_some()
                 ),
             );
             encode_sign_response(&algo_name, &sig_bytes)
@@ -2412,9 +3107,70 @@ fn encode_sign_response(algo_name: &str, sig_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn read_agent_message<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
+/// Read a full length-prefixed OpenSSH agent message under a strict total wall-clock deadline
+/// so 1-byte-at-a-time Slowloris peers cannot hold connection slots open indefinitely.
+fn read_exact_with_deadline(
+    stream: &mut UnixStream,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if stop.load(Ordering::SeqCst) {
+            return Err(SentinelError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "agent stopping",
+            )));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(SentinelError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "agent frame deadline exceeded",
+            )));
+        }
+        let slice_wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(250));
+        let _ = stream.set_read_timeout(Some(slice_wait));
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(SentinelError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "agent peer disconnected",
+                )));
+            }
+            Ok(n) => filled += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(SentinelError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn read_agent_message_with_deadline(
+    stream: &mut UnixStream,
+    stop: &AtomicBool,
+    max_frame_dur: Duration,
+) -> Result<(u8, Vec<u8>)> {
     let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf)?;
+    // Wait idly for the first header byte up to 30s (checking `stop` every 250ms),
+    // then enforce `max_frame_dur` strictly from the first byte through full body completion.
+    let idle_deadline = Instant::now() + Duration::from_secs(30);
+    read_exact_with_deadline(stream, &mut len_buf[..1], stop, idle_deadline)?;
+    let frame_deadline = Instant::now() + max_frame_dur;
+    read_exact_with_deadline(stream, &mut len_buf[1..], stop, frame_deadline)?;
+
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_AGENT_MSG_LEN {
         return Err(SentinelError::Security(format!(
@@ -2422,7 +3178,7 @@ fn read_agent_message<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
         )));
     }
     let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
+    read_exact_with_deadline(stream, &mut body, stop, frame_deadline)?;
     let msg_type = body[0];
     Ok((msg_type, body[1..].to_vec()))
 }
@@ -2677,6 +3433,12 @@ fn handle_control_client(
                     status: None,
                 }
             } else {
+                audit.record_outcome_safe(
+                    "agent.control",
+                    AuditPhase::Intent,
+                    &ctl_path.to_string_lossy(),
+                    &format!("peer_pid={peer_pid} setting pin_timeout_secs={secs}"),
+                );
                 agent_handle.set_pin_timeout_secs(secs);
                 audit.record_outcome_safe(
                     "agent.control",
@@ -2696,6 +3458,12 @@ fn handle_control_client(
             }
         }
         Ok(AgentControlRequest::LockNow) => {
+            audit.record_outcome_safe(
+                "agent.control",
+                AuditPhase::Intent,
+                &ctl_path.to_string_lossy(),
+                &format!("peer_pid={peer_pid} scrubbing cached PINs via LockNow"),
+            );
             agent_handle.lock_now();
             audit.record_outcome_safe(
                 "agent.control",
@@ -2714,21 +3482,44 @@ fn handle_control_client(
             }
         }
         Ok(AgentControlRequest::SetLockOnRemoval { enabled }) => {
-            lock_on_removal.store(enabled, Ordering::SeqCst);
-            audit.record_outcome_safe(
-                "agent.control",
-                AuditPhase::Completed,
-                &ctl_path.to_string_lossy(),
-                &format!("peer_pid={peer_pid} synced lock_on_removal={enabled}"),
-            );
-            AgentControlResponse {
-                ok: true,
-                message: format!("lock_on_removal={enabled}"),
-                status: Some(snapshot_control_status(
-                    agent_handle,
-                    recent_events,
-                    lock_on_removal,
-                )),
+            if !enabled && lock_on_removal.load(Ordering::SeqCst) {
+                audit.record_outcome_safe(
+                    "agent.control",
+                    AuditPhase::Denied,
+                    &ctl_path.to_string_lossy(),
+                    &format!(
+                        "peer_pid={peer_pid} denied disabling lock_on_removal over unauthenticated IPC"
+                    ),
+                );
+                AgentControlResponse {
+                    ok: false,
+                    message: "disabling lock-on-removal over control IPC is refused; update desktop policy and restart the service"
+                        .to_string(),
+                    status: None,
+                }
+            } else {
+                audit.record_outcome_safe(
+                    "agent.control",
+                    AuditPhase::Intent,
+                    &ctl_path.to_string_lossy(),
+                    &format!("peer_pid={peer_pid} syncing lock_on_removal={enabled}"),
+                );
+                lock_on_removal.store(enabled, Ordering::SeqCst);
+                audit.record_outcome_safe(
+                    "agent.control",
+                    AuditPhase::Completed,
+                    &ctl_path.to_string_lossy(),
+                    &format!("peer_pid={peer_pid} synced lock_on_removal={enabled}"),
+                );
+                AgentControlResponse {
+                    ok: true,
+                    message: format!("lock_on_removal={enabled}"),
+                    status: Some(snapshot_control_status(
+                        agent_handle,
+                        recent_events,
+                        lock_on_removal,
+                    )),
+                }
             }
         }
         Ok(AgentControlRequest::Stop) => {
@@ -2942,23 +3733,560 @@ mod tests {
         );
 
         let mut cache = ScopedPinCache::default();
-        let rocky = build_pin_cache_scope("TOK001", Some("192.168.0.217"), None, 100);
-        let ubuntu = build_pin_cache_scope("TOK001", Some("192.168.122.74"), None, 101);
+        let bind_rocky = VerifiedSessionBind {
+            hostkey_sha256: "a".repeat(64),
+            ssh_fingerprint: "SHA256:rocky".to_string(),
+            session_id: vec![1, 2, 3],
+            is_forwarding: false,
+        };
+        let bind_ubuntu = VerifiedSessionBind {
+            hostkey_sha256: "b".repeat(64),
+            ssh_fingerprint: "SHA256:ubuntu".to_string(),
+            session_id: vec![4, 5, 6],
+            is_forwarding: false,
+        };
+        let rocky_scope = build_verified_pin_cache_scope("TOK001", &bind_rocky);
+        let ubuntu_scope = build_verified_pin_cache_scope("TOK001", &bind_ubuntu);
         cache.insert(
-            rocky.clone(),
+            rocky_scope.clone(),
             PinBuffer::from_bytes(b"123456".to_vec()),
-            Some("fp_rocky".to_string()),
+            Some(bind_rocky.hostkey_sha256.clone()),
             Instant::now() + Duration::from_secs(60),
         );
 
-        // Same host + same hostkey hits cache; different host MUST miss!
-        assert!(cache.get_valid(&rocky, Some("fp_rocky")).is_some());
-        assert!(cache.get_valid(&ubuntu, None).is_none());
-        // Unbound caller (`None`) MUST NOT downgrade/reuse a hostkey-bound cache entry!
-        assert!(cache.get_valid(&rocky, None).is_none());
-        // Hostkey mismatch on same host alias invalidates and forces a fresh PIN prompt.
-        assert!(cache.get_valid(&rocky, Some("fp_impostor")).is_none());
-        assert!(cache.get_valid(&rocky, Some("fp_rocky")).is_none());
+        // Verified hostkey matches hit cache; different hostkey, unbound caller (`None`), or
+        // forwarded vs direct channel mismatch all miss!
+        assert!(
+            cache
+                .get_valid(&rocky_scope, Some(&bind_rocky.hostkey_sha256))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_valid(&ubuntu_scope, Some(&bind_ubuntu.hostkey_sha256))
+                .is_none()
+        );
+        assert!(cache.get_valid(&rocky_scope, None).is_none());
+        assert!(
+            cache
+                .get_valid(&rocky_scope, Some(&"c".repeat(64)))
+                .is_none()
+        );
+        // Mismatched hostkey evicted the stale entry.
+        assert!(
+            cache
+                .get_valid(&rocky_scope, Some(&bind_rocky.hostkey_sha256))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn zeroize_vec_full_wipes_spare_capacity_without_ub_and_clears_len() {
+        let mut v = Vec::with_capacity(256);
+        v.extend_from_slice(b"D 12345678\n");
+        v.truncate(2);
+        zeroize_vec_full(&mut v);
+        assert!(v.is_empty());
+        assert_eq!(v.capacity(), 256);
+        // Verify spare capacity bytes were zeroed without invoking `set_len(cap)` UB.
+        for slot in v.spare_capacity_mut() {
+            // SAFETY: `zeroize_vec_full` just initialized every byte in spare capacity to 0.
+            let b = unsafe { slot.assume_init() };
+            assert_eq!(b, 0u8);
+        }
+    }
+
+    #[test]
+    fn assuan_read_error_scrubs_partial_pin_buffer() {
+        struct PartialThenErrReader {
+            prefix: &'static [u8],
+            pos: usize,
+        }
+        impl Read for PartialThenErrReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos < self.prefix.len() {
+                    buf[0] = self.prefix[self.pos];
+                    self.pos += 1;
+                    Ok(1)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated pinentry crash",
+                    ))
+                }
+            }
+        }
+        let mut reader = PartialThenErrReader {
+            prefix: b"D 987654",
+            pos: 0,
+        };
+        let mut line = Vec::with_capacity(64);
+        assert!(read_assuan_line_raw(&mut reader, &mut line).is_err());
+        assert!(line.is_empty());
+        for slot in line.spare_capacity_mut() {
+            let b = unsafe { slot.assume_init() };
+            assert_eq!(b, 0u8);
+        }
+    }
+
+    #[test]
+    fn control_socket_denies_timeout_escalation_lock_disable_and_ipc_stop() {
+        let tmp = crate::security::PrivateTempDir::new("sentinel-ctl-strict-test").unwrap();
+        let ctl_sock = tmp.path().join("control.sock");
+        let fake_agent_sock = tmp.path().join("agent.sock");
+        let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+
+        let handle = ZeroTrustAgentHandle {
+            socket_path: fake_agent_sock,
+            stop: Arc::new(AtomicBool::new(false)),
+            pin_timeout_secs: Arc::new(AtomicU64::new(0)),
+            lock_epoch: Arc::new(AtomicU64::new(1)),
+            cached_pins: Arc::new(Mutex::new(ScopedPinCache::default())),
+            lock_passphrase_hash: Arc::new(Mutex::new(None)),
+            identities_removed: Arc::new(AtomicBool::new(false)),
+            join_handle: Arc::new(Mutex::new(None)),
+            socket_identity: None,
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let lock_flag = Arc::new(AtomicBool::new(true));
+
+        // Strict timeout-0 agent: ceiling = 0, allow_ipc_stop = false.
+        let srv = start_agent_control_server(
+            ctl_sock.clone(),
+            handle.clone(),
+            events,
+            Arc::clone(&lock_flag),
+            0,
+            false,
+            audit.clone(),
+        )
+        .unwrap();
+
+        assert!(send_agent_set_timeout(&ctl_sock, 300).is_err());
+        assert_eq!(handle.pin_timeout_secs(), 0);
+
+        assert!(send_agent_set_lock_on_removal(&ctl_sock, false).is_err());
+        assert!(lock_flag.load(Ordering::SeqCst));
+
+        assert!(send_agent_stop(&ctl_sock).is_err());
+        assert!(!handle.is_stopped());
+
+        srv.stop();
+        assert!(audit.verify_chain().unwrap().valid);
+        let log_txt = fs::read_to_string(audit.path()).unwrap();
+        assert!(log_txt.contains("\"phase\":\"denied\""));
+    }
+
+    #[test]
+    fn session_bind_verifies_ed25519_and_rejects_forged_signatures() {
+        let Ok(openssl) = resolve_system_binary(&["/usr/bin/openssl"]) else {
+            return;
+        };
+        let tmp = PrivateTempDir::new("sentinel-sessbind-unit").unwrap();
+        let priv_pem = tmp.path().join("ed25519.pem");
+        let pub_der = tmp.path().join("ed25519.pub.der");
+        let msg_bin = tmp.path().join("session_id.bin");
+        let sig_bin = tmp.path().join("sig.bin");
+
+        assert!(
+            sanitized_system_command(&openssl)
+                .args(["genpkey", "-algorithm", "ED25519", "-out"])
+                .arg(&priv_pem)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            sanitized_system_command(&openssl)
+                .args(["pkey", "-in"])
+                .arg(&priv_pem)
+                .args(["-pubout", "-outform", "DER", "-out"])
+                .arg(&pub_der)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let spki = fs::read(&pub_der).unwrap();
+        let raw_pub = &spki[spki.len() - 32..];
+        let session_id = b"0123456789abcdef0123456789abcdef";
+        fs::write(&msg_bin, session_id).unwrap();
+        assert!(
+            sanitized_system_command(&openssl)
+                .args(["pkeyutl", "-sign", "-inkey"])
+                .arg(&priv_pem)
+                .args(["-rawin", "-in"])
+                .arg(&msg_bin)
+                .arg("-out")
+                .arg(&sig_bin)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let raw_sig = fs::read(&sig_bin).unwrap();
+
+        let mut hostkey_blob = Vec::new();
+        write_ssh_string(&mut hostkey_blob, b"ssh-ed25519");
+        write_ssh_string(&mut hostkey_blob, raw_pub);
+
+        let mut sig_blob = Vec::new();
+        write_ssh_string(&mut sig_blob, b"ssh-ed25519");
+        write_ssh_string(&mut sig_blob, &raw_sig);
+
+        let mut ext_payload = Vec::new();
+        write_ssh_string(&mut ext_payload, b"session-bind@openssh.com");
+        write_ssh_string(&mut ext_payload, &hostkey_blob);
+        write_ssh_string(&mut ext_payload, session_id);
+        write_ssh_string(&mut ext_payload, &sig_blob);
+        ext_payload.push(1u8);
+
+        let verified = verify_session_bind_extension(&ext_payload).expect("valid ed25519 bind");
+        assert!(verified.is_forwarding);
+        assert!(verified.ssh_fingerprint.starts_with("SHA256:"));
+
+        // Flip 1 bit in signature -> MUST fail verification!
+        let mut forged_sig = raw_sig.clone();
+        forged_sig[0] ^= 0x01;
+        let mut forged_sig_blob = Vec::new();
+        write_ssh_string(&mut forged_sig_blob, b"ssh-ed25519");
+        write_ssh_string(&mut forged_sig_blob, &forged_sig);
+        let mut forged_payload = Vec::new();
+        write_ssh_string(&mut forged_payload, b"session-bind@openssh.com");
+        write_ssh_string(&mut forged_payload, &hostkey_blob);
+        write_ssh_string(&mut forged_payload, session_id);
+        write_ssh_string(&mut forged_payload, &forged_sig_blob);
+        forged_payload.push(0u8);
+        assert!(verify_session_bind_extension(&forged_payload).is_err());
+
+        // End-to-end wire protocol proof: honest session-bind returns SSH_AGENT_SUCCESS and
+        // reuses cached PIN across 2 signs; forged bind returns EXTENSION_FAILURE and NEVER
+        // reuses cached PIN; unbound connection also NEVER reuses cached PIN.
+        struct BindMockSigner(AgentIdentity);
+        impl AgentSignerBackend for BindMockSigner {
+            fn list_signing_identities(&self) -> Result<Vec<AgentIdentity>> {
+                Ok(vec![self.0.clone()])
+            }
+            fn query_token_pin_flags(&self, _slot_id: u64) -> (bool, bool, bool) {
+                (false, false, false)
+            }
+            fn sign_with_pin(
+                &self,
+                _identity: &AgentIdentity,
+                _data: &[u8],
+                _flags: u32,
+                _pin: &PinBuffer,
+            ) -> Result<(String, Vec<u8>)> {
+                Ok(("rsa-sha2-256".to_string(), vec![0xAA, 0xBB]))
+            }
+        }
+        let signer = Arc::new(BindMockSigner(AgentIdentity {
+            slot_id: 1,
+            cka_id: vec![1],
+            key_type: "ssh-rsa".to_string(),
+            key_blob: b"bind-mock-rsa".to_vec(),
+            comment: "PIV Auth".to_string(),
+            token_label: "PIV_II".to_string(),
+            token_serial: "SER123".to_string(),
+            priority: 0,
+        }));
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let p_c = Arc::clone(&prompts);
+        let pin_prompt: PinPromptFn = Arc::new(move |_| {
+            p_c.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(PinBuffer::from_bytes(b"123456".to_vec())))
+        });
+        let audit = AuditSink::new(tmp.path().join("bind-audit.jsonl"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let timeout = Arc::new(AtomicU64::new(60));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cache = Arc::new(Mutex::new(ScopedPinCache::default()));
+        let lock_hash = Arc::new(Mutex::new(None));
+        let removed = Arc::new(AtomicBool::new(false));
+        let sock_path = tmp.path().join("bind.sock");
+
+        let send_recv = |c: &mut UnixStream, body: &[u8]| -> Vec<u8> {
+            write_agent_message(c, body).unwrap();
+            let mut lbuf = [0u8; 4];
+            c.read_exact(&mut lbuf).unwrap();
+            let n = u32::from_be_bytes(lbuf) as usize;
+            let mut out = vec![0u8; n];
+            c.read_exact(&mut out).unwrap();
+            out
+        };
+        let mut sign_req = vec![SSH_AGENTC_SIGN_REQUEST];
+        write_ssh_string(&mut sign_req, b"bind-mock-rsa");
+        write_ssh_string(&mut sign_req, b"challenge");
+        sign_req.extend_from_slice(&SSH_AGENT_RSA_SHA2_256.to_be_bytes());
+
+        // Connection 1: valid session-bind -> SSH_AGENT_SUCCESS, 2 signs -> 1 prompt!
+        let (mut c1, s1) = UnixStream::pair().unwrap();
+        let (st1, sg1, pr1, tm1, ep1, ca1, lk1, rm1, au1, sp1) = (
+            Arc::clone(&stop),
+            Arc::clone(&signer),
+            Arc::clone(&pin_prompt),
+            Arc::clone(&timeout),
+            Arc::clone(&epoch),
+            Arc::clone(&cache),
+            Arc::clone(&lock_hash),
+            Arc::clone(&removed),
+            audit.clone(),
+            sock_path.clone(),
+        );
+        let j1 = std::thread::spawn(move || {
+            handle_agent_connection(
+                s1,
+                std::process::id() as i32,
+                &st1,
+                sg1.as_ref(),
+                &pr1,
+                &None,
+                &tm1,
+                &ep1,
+                &ca1,
+                &lk1,
+                &rm1,
+                &au1,
+                &sp1,
+            );
+        });
+        let mut valid_ext_msg = vec![SSH_AGENTC_EXTENSION];
+        valid_ext_msg.extend_from_slice(&ext_payload);
+        assert_eq!(send_recv(&mut c1, &valid_ext_msg), vec![SSH_AGENT_SUCCESS]);
+        assert_eq!(send_recv(&mut c1, &sign_req)[0], SSH_AGENT_SIGN_RESPONSE);
+        assert_eq!(send_recv(&mut c1, &sign_req)[0], SSH_AGENT_SIGN_RESPONSE);
+        assert_eq!(prompts.load(Ordering::SeqCst), 1);
+        drop(c1);
+        let _ = j1.join();
+
+        // Connection 2: forged session-bind -> EXTENSION_FAILURE, sign MUST prompt again (no cache hit)!
+        let (mut c2, s2) = UnixStream::pair().unwrap();
+        let (st2, sg2, pr2, tm2, ep2, ca2, lk2, rm2, au2, sp2) = (
+            Arc::clone(&stop),
+            Arc::clone(&signer),
+            Arc::clone(&pin_prompt),
+            Arc::clone(&timeout),
+            Arc::clone(&epoch),
+            Arc::clone(&cache),
+            Arc::clone(&lock_hash),
+            Arc::clone(&removed),
+            audit.clone(),
+            sock_path.clone(),
+        );
+        let j2 = std::thread::spawn(move || {
+            handle_agent_connection(
+                s2,
+                std::process::id() as i32,
+                &st2,
+                sg2.as_ref(),
+                &pr2,
+                &None,
+                &tm2,
+                &ep2,
+                &ca2,
+                &lk2,
+                &rm2,
+                &au2,
+                &sp2,
+            );
+        });
+        let mut forged_ext_msg = vec![SSH_AGENTC_EXTENSION];
+        forged_ext_msg.extend_from_slice(&forged_payload);
+        assert_eq!(
+            send_recv(&mut c2, &forged_ext_msg),
+            vec![SSH_AGENT_EXTENSION_FAILURE]
+        );
+        assert_eq!(send_recv(&mut c2, &sign_req)[0], SSH_AGENT_SIGN_RESPONSE);
+        assert_eq!(prompts.load(Ordering::SeqCst), 2);
+        drop(c2);
+        let _ = j2.join();
+    }
+
+    #[test]
+    fn agent_protocol_enforces_lock_unlock_remove_all_sha1_refusal_unbound_no_cache_and_slowloris()
+    {
+        struct MockSigner {
+            id: AgentIdentity,
+            sign_calls: AtomicUsize,
+        }
+        impl AgentSignerBackend for MockSigner {
+            fn list_signing_identities(&self) -> Result<Vec<AgentIdentity>> {
+                Ok(vec![self.id.clone()])
+            }
+            fn query_token_pin_flags(&self, _slot_id: u64) -> (bool, bool, bool) {
+                (false, false, false)
+            }
+            fn sign_with_pin(
+                &self,
+                _identity: &AgentIdentity,
+                _data: &[u8],
+                flags: u32,
+                _pin: &PinBuffer,
+            ) -> Result<(String, Vec<u8>)> {
+                self.sign_calls.fetch_add(1, Ordering::SeqCst);
+                let algo = if (flags & SSH_AGENT_RSA_SHA2_512) != 0 {
+                    "rsa-sha2-512"
+                } else {
+                    "rsa-sha2-256"
+                };
+                Ok((algo.to_string(), vec![0xDE, 0xAD, 0xBE, 0xEF]))
+            }
+        }
+
+        let tmp = PrivateTempDir::new("sentinel-agent-proto-test").unwrap();
+        let audit = AuditSink::new(tmp.path().join("audit.jsonl"));
+        let signer = Arc::new(MockSigner {
+            id: AgentIdentity {
+                slot_id: 1,
+                cka_id: vec![1],
+                key_type: "ssh-rsa".to_string(),
+                key_blob: b"mock-rsa-keyblob".to_vec(),
+                comment: "PIV Auth".to_string(),
+                token_label: "PIV_II".to_string(),
+                token_serial: "SER123".to_string(),
+                priority: 0,
+            },
+            sign_calls: AtomicUsize::new(0),
+        });
+        let prompt_calls = Arc::new(AtomicUsize::new(0));
+        let pc_c = Arc::clone(&prompt_calls);
+        let pin_prompt: PinPromptFn = Arc::new(move |_| {
+            pc_c.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(PinBuffer::from_bytes(b"123456".to_vec())))
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let timeout = Arc::new(AtomicU64::new(60));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cache = Arc::new(Mutex::new(ScopedPinCache::default()));
+        let lock_hash = Arc::new(Mutex::new(None));
+        let removed = Arc::new(AtomicBool::new(false));
+        let sock_path = tmp.path().join("agent.sock");
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let s_stop = Arc::clone(&stop);
+        let s_signer = Arc::clone(&signer);
+        let s_timeout = Arc::clone(&timeout);
+        let s_epoch = Arc::clone(&epoch);
+        let s_cache = Arc::clone(&cache);
+        let s_lock = Arc::clone(&lock_hash);
+        let s_rem = Arc::clone(&removed);
+        let s_audit = audit.clone();
+        let s_path = sock_path.clone();
+
+        let jh = std::thread::spawn(move || {
+            handle_agent_connection(
+                server,
+                std::process::id() as i32,
+                &s_stop,
+                s_signer.as_ref(),
+                &pin_prompt,
+                &None,
+                &s_timeout,
+                &s_epoch,
+                &s_cache,
+                &s_lock,
+                &s_rem,
+                &s_audit,
+                &s_path,
+            );
+        });
+
+        let send_recv = |c: &mut UnixStream, body: &[u8]| -> Vec<u8> {
+            write_agent_message(c, body).unwrap();
+            let mut lbuf = [0u8; 4];
+            c.read_exact(&mut lbuf).unwrap();
+            let n = u32::from_be_bytes(lbuf) as usize;
+            let mut out = vec![0u8; n];
+            c.read_exact(&mut out).unwrap();
+            out
+        };
+
+        // 1. Legacy SHA-1 ssh-rsa (flags = 0) MUST be refused.
+        let mut sha1_req = vec![SSH_AGENTC_SIGN_REQUEST];
+        write_ssh_string(&mut sha1_req, b"mock-rsa-keyblob");
+        write_ssh_string(&mut sha1_req, b"challenge");
+        sha1_req.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(send_recv(&mut client, &sha1_req), vec![SSH_AGENT_FAILURE]);
+
+        // 2. Unbound peer with timeout=60s MUST prompt EVERY time (zero cache reuse!).
+        let mut sha2_req = vec![SSH_AGENTC_SIGN_REQUEST];
+        write_ssh_string(&mut sha2_req, b"mock-rsa-keyblob");
+        write_ssh_string(&mut sha2_req, b"challenge");
+        sha2_req.extend_from_slice(&SSH_AGENT_RSA_SHA2_256.to_be_bytes());
+        assert_eq!(
+            send_recv(&mut client, &sha2_req)[0],
+            SSH_AGENT_SIGN_RESPONSE
+        );
+        assert_eq!(
+            send_recv(&mut client, &sha2_req)[0],
+            SSH_AGENT_SIGN_RESPONSE
+        );
+        assert_eq!(prompt_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 2);
+
+        // 3. SSH_AGENTC_LOCK suspends identities + signing until matching SSH_AGENTC_UNLOCK.
+        let mut lock_req = vec![SSH_AGENTC_LOCK];
+        write_ssh_string(&mut lock_req, b"secret-lock");
+        assert_eq!(send_recv(&mut client, &lock_req), vec![SSH_AGENT_SUCCESS]);
+        let id_when_locked = send_recv(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(
+            id_when_locked,
+            vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]
+        );
+        assert_eq!(send_recv(&mut client, &sha2_req), vec![SSH_AGENT_FAILURE]);
+
+        let mut bad_unlock = vec![SSH_AGENTC_UNLOCK];
+        write_ssh_string(&mut bad_unlock, b"wrong");
+        assert_eq!(send_recv(&mut client, &bad_unlock), vec![SSH_AGENT_FAILURE]);
+
+        let mut good_unlock = vec![SSH_AGENTC_UNLOCK];
+        write_ssh_string(&mut good_unlock, b"secret-lock");
+        assert_eq!(
+            send_recv(&mut client, &good_unlock),
+            vec![SSH_AGENT_SUCCESS]
+        );
+
+        // 4. SSH_AGENTC_REMOVE_ALL_IDENTITIES empties identities and refuses signs.
+        assert_eq!(
+            send_recv(&mut client, &[SSH_AGENTC_REMOVE_ALL_IDENTITIES]),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        let id_after_rm = send_recv(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(id_after_rm, vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]);
+        assert_eq!(send_recv(&mut client, &sha2_req), vec![SSH_AGENT_FAILURE]);
+
+        drop(client);
+        let _ = jh.join();
+
+        // 5. Slowloris partial frame MUST hit total frame deadline quickly.
+        let (mut slow_client, mut slow_server) = UnixStream::pair().unwrap();
+        slow_client
+            .write_all(&[0, 0, 0, 50, SSH_AGENTC_SIGN_REQUEST])
+            .unwrap();
+        let slow_res =
+            read_agent_message_with_deadline(&mut slow_server, &stop, Duration::from_millis(120));
+        assert!(slow_res.is_err());
+
+        // 6. Stop/lock-epoch abort prevents signing even with cached PIN when stopped.
+        stop.store(true, Ordering::SeqCst);
+        let stopped_reply = handle_sign_request(
+            &sha2_req[1..],
+            1,
+            None,
+            None,
+            &stop,
+            signer.as_ref(),
+            &(Arc::new(|_: &AgentSignPrompt| Ok(Some(PinBuffer::from_bytes(b"123456".to_vec()))))
+                as PinPromptFn),
+            &None,
+            &timeout,
+            &epoch,
+            &cache,
+            &lock_hash,
+            &audit,
+            &sock_path,
+        );
+        assert_eq!(stopped_reply, vec![SSH_AGENT_FAILURE]);
+        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -2974,6 +4302,8 @@ mod tests {
             pin_timeout_secs: Arc::new(AtomicU64::new(0)),
             lock_epoch: Arc::new(AtomicU64::new(1)),
             cached_pins: Arc::new(Mutex::new(ScopedPinCache::default())),
+            lock_passphrase_hash: Arc::new(Mutex::new(None)),
+            identities_removed: Arc::new(AtomicBool::new(false)),
             join_handle: Arc::new(Mutex::new(None)),
             socket_identity: None,
         };
@@ -3024,10 +4354,58 @@ mod tests {
 
     #[test]
     fn pkcs11_function_list_offsets_match_system_opensc_exports() {
-        let lib_path = "/usr/lib64/opensc-pkcs11.so";
-        if !Path::new(lib_path).is_file() {
+        // Always assert static PKCS#11 v2.40 C_FUNCTION_LIST pointer table slot indices
+        // (never silently passes without checking offsets even on minimal build hosts).
+        let ptr_sz = std::mem::size_of::<usize>();
+        let base = std::mem::offset_of!(CkFunctionList, c_initialize);
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_get_slot_list),
+            base + 4 * ptr_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_get_token_info),
+            base + 6 * ptr_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_open_session),
+            base + 12 * ptr_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_login),
+            base + 18 * ptr_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_logout),
+            base + 19 * ptr_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_get_attribute_value),
+            base + 24 * ptr_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_find_objects_init),
+            base + 26 * ptr_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_sign_init),
+            base + 42 * ptr_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(CkFunctionList, c_sign),
+            base + 43 * ptr_sz
+        );
+
+        let lib_path = [
+            "/usr/lib64/opensc-pkcs11.so",
+            "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so",
+            "/usr/lib/aarch64-linux-gnu/opensc-pkcs11.so",
+            "/usr/lib/opensc-pkcs11.so",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file());
+        let Some(lib_path) = lib_path else {
             return;
-        }
+        };
         // Load directly inside the test so userns UID-mapped sandboxes still verify C ABI offsets.
         unsafe {
             let lib = Library::new(lib_path).unwrap();

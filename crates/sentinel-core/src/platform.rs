@@ -141,16 +141,41 @@ pub fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Detect whether Linux kernel FIPS 140-3 mode is active, failing closed if the kernel
+/// marker exists but cannot be read or contains an unexpected value.
+pub fn is_fips_enabled_checked() -> crate::error::Result<bool> {
+    is_fips_enabled_from_path_checked(Path::new("/proc/sys/crypto/fips_enabled"))
+}
+
+/// Read FIPS status from an explicit path, failing closed on read errors other than `NotFound`
+/// or malformed content (testable without touching `/proc`).
+pub fn is_fips_enabled_from_path_checked(path: &Path) -> crate::error::Result<bool> {
+    match fs::read_to_string(path) {
+        Ok(raw) => match raw.trim() {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            other => Err(crate::error::SentinelError::FipsUnavailable(format!(
+                "unexpected kernel FIPS marker value in {}: {:?}",
+                path.display(),
+                other
+            ))),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(crate::error::SentinelError::FipsUnavailable(format!(
+            "cannot read kernel FIPS marker {} (failing closed): {e}",
+            path.display()
+        ))),
+    }
+}
+
 /// Detect whether Linux kernel FIPS 140-3 mode is active.
 pub fn is_fips_enabled() -> bool {
-    is_fips_enabled_from_path(Path::new("/proc/sys/crypto/fips_enabled"))
+    is_fips_enabled_checked().unwrap_or(true)
 }
 
 /// Read FIPS status from an explicit path (testable without touching `/proc`).
 pub fn is_fips_enabled_from_path(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
+    is_fips_enabled_from_path_checked(path).unwrap_or(true)
 }
 
 /// Detect platform metadata from the live host (`/etc/os-release` and `/proc`).

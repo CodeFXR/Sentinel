@@ -1205,10 +1205,23 @@ pub fn read_pin_from_tty(prompt: &str) -> Result<PinBuffer> {
     let mut prev_sigterm: libc::sigaction = unsafe { std::mem::zeroed() };
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = restore_tty_on_signal as *const () as usize;
-    unsafe {
-        let _ = libc::sigemptyset(&mut sa.sa_mask);
-        let _ = libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint);
-        let _ = libc::sigaction(libc::SIGTERM, &sa, &mut prev_sigterm);
+    let sig_res: std::io::Result<()> = unsafe {
+        if libc::sigemptyset(&mut sa.sa_mask) != 0
+            || libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint) != 0
+        {
+            Err(std::io::Error::last_os_error())
+        } else if libc::sigaction(libc::SIGTERM, &sa, &mut prev_sigterm) != 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut());
+            Err(err)
+        } else {
+            Ok(())
+        }
+    };
+    if let Err(e) = sig_res {
+        SAVED_TERMIOS_READY.store(false, Ordering::Release);
+        SAVED_TTY_FD.store(-1, Ordering::Release);
+        return Err(SentinelError::Io(e));
     }
 
     struct EchoGuard {
@@ -1756,10 +1769,11 @@ pub fn parse_dod_upn(raw_upn: &str) -> DodUpnInfo {
             poa_category: poa_label(poa_code).to_string(),
         }
     } else {
-        let edipi = if prefix.len() >= 10 && prefix[..10].bytes().all(|b| b.is_ascii_digit()) {
-            prefix[..10].to_string()
-        } else {
-            String::new()
+        let edipi = match prefix.as_bytes().get(..10) {
+            Some(first10) if first10.iter().all(u8::is_ascii_digit) => {
+                String::from_utf8_lossy(first10).into_owned()
+            }
+            _ => String::new(),
         };
         DodUpnInfo {
             raw_upn: clean,
@@ -2587,5 +2601,18 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn parse_dod_upn_handles_multibyte_utf8_at_offset_10_without_panicking() {
+        // Multibyte UTF-8 right across byte index 10 previously panicked on `&prefix[..10]`.
+        let u1 = parse_dod_upn("123456789é@mil");
+        assert!(u1.edipi.is_empty());
+        let u2 = parse_dod_upn("é1234567890@mil");
+        assert!(u2.edipi.is_empty());
+        let u3 = parse_dod_upn("1234567890é@mil");
+        assert_eq!(u3.edipi, "1234567890");
+        let u4 = parse_dod_upn("123456789012345é@mil");
+        assert_eq!(u4.edipi, "1234567890");
     }
 }

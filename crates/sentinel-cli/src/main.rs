@@ -1566,7 +1566,7 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
     }
     let parsed = match parse_args(
         args,
-        &["--json", "--watch-card"],
+        &["--json", "--watch-card", "--no-watch-card"],
         &[
             "--pki-dir",
             "--audit-path",
@@ -1603,7 +1603,8 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
                 );
             }
         },
-        None => pin_timeout_secs.max(300),
+        // Default ceiling equals the startup timeout (0 means strict 0, never silently raiseable).
+        None => pin_timeout_secs,
     };
     if pin_timeout_secs > max_pin_timeout_secs {
         return print_usage_error(
@@ -1614,7 +1615,8 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
         );
     }
 
-    let watch_card = parsed.has("--watch-card");
+    // Default card hotplug watcher ON for the Zero Trust agent unless explicitly disabled.
+    let watch_card = !parsed.has("--no-watch-card");
     let socket_path = parsed
         .val("--socket")
         .map(PathBuf::from)
@@ -1664,16 +1666,15 @@ fn cmd_agent(args: &[String], json_output: bool) -> ExitCode {
         inspect_lock_on_removal().enabled,
     ));
 
-    // When managed by `systemd --user`, disallow unauthenticated IPC Stop so service lifecycle
-    // goes exclusively through `systemctl --user stop sentinel-agent.service`.
-    let managed_by_systemd = std::env::var_os("INVOCATION_ID").is_some();
+    // Never permit unauthenticated same-UID IPC Stop on the control socket; stop via SIGINT/SIGTERM
+    // or `systemctl --user stop sentinel-agent.service`.
     let ctl_server = match start_agent_control_server(
         control_path.clone(),
         handle.clone(),
         std::sync::Arc::clone(&recent_events),
         std::sync::Arc::clone(&lock_on_removal),
         max_pin_timeout_secs,
-        !managed_by_systemd,
+        false,
         audit.clone(),
     ) {
         Ok(s) => Some(s),

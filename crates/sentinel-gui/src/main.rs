@@ -1128,15 +1128,23 @@ fn start_agent_for_gui_sync(
 
         let key_label = req.key_label.clone();
         let algo = req.algorithm.clone();
-        let target_host = req.target_host.clone().unwrap_or_default();
-        let is_forwarded = req.is_forwarded;
-        let warn_msg = if req.final_try_warning {
-            "WARNING: FINAL PIN ATTEMPT REMAINING.".to_string()
-        } else if req.retries_low_warning {
-            "Notice: Smart card PIN retry count is low.".to_string()
-        } else {
-            String::new()
+        let target_host = match (&req.verified_hostkey_fp, &req.target_host) {
+            (Some(fp), Some(hint)) => format!("{fp} (hint: {hint})"),
+            (Some(fp), None) => fp.clone(),
+            (None, Some(hint)) => format!("unverified hint: {hint}"),
+            (None, None) => "unverified caller".to_string(),
         };
+        let is_forwarded = req.is_forwarded;
+        let mut warn_parts: Vec<String> = Vec::new();
+        if req.final_try_warning {
+            warn_parts.push("WARNING: FINAL PIN ATTEMPT REMAINING.".to_string());
+        } else if req.retries_low_warning {
+            warn_parts.push("Notice: Smart card PIN retry count is low.".to_string());
+        }
+        if let Some(ctx) = &req.auth_context {
+            warn_parts.push(ctx.clone());
+        }
+        let warn_msg = warn_parts.join(" ");
 
         let tx_dispatch = Arc::clone(&tx_cell);
         if slint::invoke_from_event_loop(move || {

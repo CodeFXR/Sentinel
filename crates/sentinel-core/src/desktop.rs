@@ -1186,7 +1186,6 @@ fn validate_systemd_exec_path(path: &Path) -> Result<String> {
 /// Render the hardened `systemd --user` unit file for Sentinel's background agent + card watcher.
 pub fn render_user_agent_unit(sentinel_bin_clean: &str, pin_timeout_secs: u64) -> String {
     let clamped = pin_timeout_secs.min(3600);
-    let max_ceiling = clamped.max(300);
     format!(
         "# Managed by Sentinel (sentinel desktop autostart-enable)\n\
          [Unit]\n\
@@ -1198,7 +1197,7 @@ pub fn render_user_agent_unit(sentinel_bin_clean: &str, pin_timeout_secs: u64) -
          Type=simple\n\
          UMask=0077\n\
          NoNewPrivileges=true\n\
-         ExecStart={sentinel_bin_clean} agent --pin-timeout {clamped} --max-pin-timeout {max_ceiling} --watch-card\n\
+         ExecStart={sentinel_bin_clean} agent --pin-timeout {clamped} --max-pin-timeout {clamped} --watch-card\n\
          Restart=on-failure\n\
          RestartSec=2\n\
          \n\
@@ -1486,7 +1485,11 @@ mod tests {
     fn renders_hardened_user_agent_unit_and_rejects_unsafe_paths() {
         let unit = render_user_agent_unit("/usr/bin/sentinel", 60);
         assert!(unit.contains(
-            "ExecStart=/usr/bin/sentinel agent --pin-timeout 60 --max-pin-timeout 300 --watch-card"
+            "ExecStart=/usr/bin/sentinel agent --pin-timeout 60 --max-pin-timeout 60 --watch-card"
+        ));
+        let strict_unit = render_user_agent_unit("/usr/bin/sentinel", 0);
+        assert!(strict_unit.contains(
+            "ExecStart=/usr/bin/sentinel agent --pin-timeout 0 --max-pin-timeout 0 --watch-card"
         ));
         assert!(unit.contains("UMask=0077"));
         assert!(unit.contains("NoNewPrivileges=true"));
