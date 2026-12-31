@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/sentinel.png" alt="Sentinel" width="180" />
+  <img src="assets/sentinel.png" alt="Sentinel" width="220" />
 
   <h1>Sentinel</h1>
 
