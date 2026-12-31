@@ -57,6 +57,7 @@ export component PinChallengeDialog inherits Window {
 
     in-out property <string> key-label: "PIV Authentication";
     in-out property <string> algorithm: "rsa-sha2-256";
+    in-out property <string> target-host: "";
     in-out property <string> warning-text: "";
     in-out property <string> pin-value: "";
     in-out property <int> pin-dots: 0;
@@ -109,7 +110,9 @@ export component PinChallengeDialog inherits Window {
         }
 
         Text {
-            text: "Sign SSH / sudo challenge with " + root.key-label;
+            text: root.target-host != ""
+                ? "Sign SSH / sudo on " + root.target-host + " with " + root.key-label
+                : "Sign SSH / sudo challenge with " + root.key-label;
             font-size: Tokens.font-caption;
             color: Tokens.text-secondary;
             overflow: elide;
@@ -226,6 +229,8 @@ export component SentinelApp inherits Window {
     in-out property <bool> omnissa-installed: false;
     in-out property <bool> lock-on-removal-enabled: false;
     in-out property <string> lock-on-removal-detail: "-";
+    in-out property <bool> configuring-browsers: false;
+    in-out property <bool> toggling-lock: false;
     in-out property <string> platform-pretty: "Linux";
     in-out property <bool> fips-enabled: false;
     in-out property <int> doctor-pass: 0;
@@ -424,54 +429,70 @@ export component SentinelApp inherits Window {
                 }
             }
 
-            // Scrollable Responsive Workspace (viewport width bound to visible width so tiling never clips)
-            ScrollView {
+            // Workspace column: pinned status banner above responsive ScrollView so feedback
+            // is always visible even when scrolled down inside Workstation or Diagnostics.
+            VerticalLayout {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
-                viewport-width: self.visible-width;
-                viewport-height: workspace-content.preferred-height;
-                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
-                workspace-content := VerticalLayout {
-                    width: parent.visible-width;
-                    padding: root.narrow ? Tokens.space-md : Tokens.space-lg;
-                    spacing: Tokens.space-md;
-                    alignment: start;
+                if root.banner-text != "": Rectangle {
+                    background: Tokens.bg-canvas;
+                    VerticalLayout {
+                        padding-left: root.narrow ? Tokens.space-md : Tokens.space-lg;
+                        padding-right: root.narrow ? Tokens.space-md : Tokens.space-lg;
+                        padding-top: Tokens.space-sm;
+                        padding-bottom: 2px;
 
-                    if root.banner-text != "": Rectangle {
-                        min-height: 36px;
-                        border-radius: Tokens.radius-sm;
-                        border-width: 1px;
-                        background: root.banner-tone == "pass" ? Tokens.status-pass-bg
-                                  : root.banner-tone == "danger" ? Tokens.status-danger-bg
-                                  : root.banner-tone == "warn" ? Tokens.status-warn-bg
-                                  : Tokens.status-info-bg;
-                        border-color: root.banner-tone == "pass" ? Tokens.status-pass-border
-                                    : root.banner-tone == "danger" ? Tokens.status-danger-border
-                                    : root.banner-tone == "warn" ? Tokens.status-warn-border
-                                    : Tokens.status-info-border;
+                        Rectangle {
+                            min-height: 36px;
+                            border-radius: Tokens.radius-sm;
+                            border-width: 1px;
+                            background: root.banner-tone == "pass" ? Tokens.status-pass-bg
+                                      : root.banner-tone == "danger" ? Tokens.status-danger-bg
+                                      : root.banner-tone == "warn" ? Tokens.status-warn-bg
+                                      : Tokens.status-info-bg;
+                            border-color: root.banner-tone == "pass" ? Tokens.status-pass-border
+                                        : root.banner-tone == "danger" ? Tokens.status-danger-border
+                                        : root.banner-tone == "warn" ? Tokens.status-warn-border
+                                        : Tokens.status-info-border;
 
-                        HorizontalLayout {
-                            padding: 8px;
-                            spacing: 10px;
-                            alignment: space-between;
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.banner-text;
-                                font-size: Tokens.font-body;
-                                vertical-alignment: center;
-                                color: Tokens.text-primary;
-                                wrap: word-wrap;
-                            }
-                            ActionButton {
-                                label: "Dismiss";
-                                variant: "secondary";
-                                height: 26px;
-                                min-width: 64px;
-                                clicked => { root.banner-text = ""; }
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 10px;
+                                alignment: space-between;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.banner-text;
+                                    font-size: Tokens.font-body;
+                                    vertical-alignment: center;
+                                    color: Tokens.text-primary;
+                                    wrap: word-wrap;
+                                }
+                                ActionButton {
+                                    label: "Dismiss";
+                                    variant: "secondary";
+                                    height: 26px;
+                                    min-width: 64px;
+                                    clicked => { root.banner-text = ""; }
+                                }
                             }
                         }
                     }
+                }
+
+                // Scrollable Responsive Workspace (viewport width bound to visible width so tiling never clips)
+                ScrollView {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    viewport-width: self.visible-width;
+                    viewport-height: workspace-content.preferred-height;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                    workspace-content := VerticalLayout {
+                        width: parent.visible-width;
+                        padding: root.narrow ? Tokens.space-md : Tokens.space-lg;
+                        spacing: Tokens.space-md;
+                        alignment: start;
 
                     // ============================================================
                     // TAB 0: MY CARD (Clean ActivClient User Home)
@@ -969,7 +990,8 @@ export component SentinelApp inherits Window {
                                         Text { text: "PKCS#11: " + root.desktop-pkcs11; font-size: Tokens.font-caption; color: Tokens.text-secondary; overflow: elide; }
                                     }
                                     ActionButton {
-                                        label: "Configure Browsers";
+                                        label: root.configuring-browsers ? "Configuring..." : "Configure Browsers";
+                                        busy: root.configuring-browsers;
                                         variant: "primary";
                                         clicked => { root.configure-browsers(); }
                                     }
@@ -1021,6 +1043,7 @@ export component SentinelApp inherits Window {
                                 Text { text: root.lock-on-removal-detail; font-size: Tokens.font-body; color: Tokens.text-secondary; wrap: word-wrap; }
                                 ActionButton {
                                     label: root.lock-on-removal-enabled ? "Disable Auto-Lock" : "Enable Lock on Removal";
+                                    busy: root.toggling-lock;
                                     variant: root.lock-on-removal-enabled ? "secondary" : "primary";
                                     clicked => { root.toggle-lock-on-removal(); }
                                 }
@@ -1105,6 +1128,7 @@ export component SentinelApp inherits Window {
                         }
                     }
                 }
+            }
             }
         }
         }

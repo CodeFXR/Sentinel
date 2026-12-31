@@ -2,13 +2,14 @@
 //!
 //! Configures workstation-side CAC capabilities cleanly with `--dry-run` previews,
 //! Dread Ledger auditing, and symmetrical rollback:
-//! - Firefox and Chromium/Chrome/Edge NSS PKCS#11 databases (`modutil` + `certutil`
-//!   pointing at `p11-kit-proxy.so` or `opensc-pkcs11.so`, plus DoD Root CAs).
+//! - Firefox and Chromium/Chrome/Brave/Edge NSS PKCS#11 databases (`modutil` + `certutil`
+//!   pointing at `p11-kit-proxy.so` or `opensc-pkcs11.so`, plus DoD Root CAs / system
+//!   `p11-kit-trust.so` awareness).
 //! - Omnissa Horizon Client (and legacy VMware Horizon Client) smart card redirection
 //!   readiness and PKCS#11 symlink wiring (`/usr/lib/omnissa/horizon/pkcs11/` or
 //!   `/usr/lib/vmware/view/pkcs11/`).
-//! - GNOME / KDE screen lock on CAC removal (`org.gnome.settings-daemon.peripherals.smartcard`
-//!   `removal-action = 'lock-screen'`).
+//! - GNOME / KDE / Wayland screen lock on CAC removal (`gsettings` with live user D-Bus
+//!   session environment + direct `gdbus` / `loginctl lock-session` trigger on card/reader pull).
 
 use crate::audit::{AuditPhase, AuditSink};
 use crate::error::{Result, SentinelError};
@@ -22,8 +23,57 @@ use serde::Serialize;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const MODULE_DISPLAY_NAME: &str = "Sentinel DoD CAC";
+
+/// Build a hardened command for user-session desktop tools (`gsettings`, `gdbus`, `loginctl`,
+/// `modutil`, `certutil`) that preserves ONLY safe user session variables so D-Bus, `dconf`,
+/// and `$HOME` NSS databases actually resolve to the live desktop session.
+fn user_session_command(binary: &Path) -> Command {
+    let mut cmd = sanitized_system_command(binary);
+    for key in [
+        "HOME",
+        "USER",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_ID",
+        "XDG_SESSION_TYPE",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+
+/// Check whether OS-wide `p11-kit-trust` provides DoD Root CAs automatically to NSS browsers
+/// (standard on Fedora and RHEL where `libnssckbi.so` links to `p11-kit-trust.so`).
+fn system_p11_kit_has_dod_roots() -> bool {
+    const SYSTEM_CA_BUNDLES: &[&str] = &[
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+    ];
+    let has_dod_in_os = SYSTEM_CA_BUNDLES.iter().any(|p| {
+        fs::read_to_string(p)
+            .map(|txt| txt.contains("DoD Root CA") || txt.contains("DoD_Root_CA"))
+            .unwrap_or(false)
+    });
+    if !has_dod_in_os {
+        return false;
+    }
+    const P11_KIT_TRUST_LIBS: &[&str] = &[
+        "/usr/lib64/pkcs11/p11-kit-trust.so",
+        "/usr/lib/x86_64-linux-gnu/pkcs11/p11-kit-trust.so",
+        "/usr/lib/aarch64-linux-gnu/pkcs11/p11-kit-trust.so",
+    ];
+    P11_KIT_TRUST_LIBS.iter().any(|p| Path::new(p).is_file())
+}
 
 /// Status of a discovered browser NSS database.
 #[derive(Debug, Clone, Serialize)]
@@ -90,14 +140,14 @@ pub fn discover_browser_pkcs11_library() -> Result<String> {
     discover_pkcs11_library(None)
 }
 
-/// Discover user Firefox and Chromium/Chrome/Edge NSS SQLite (`cert9.db`) databases.
+/// Discover user Firefox and Chromium/Chrome/Brave/Edge NSS SQLite (`cert9.db`) databases.
 pub fn discover_nss_databases(home_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
 
-    // Chromium / Google Chrome / Microsoft Edge / Brave shared Linux NSS database.
+    // Chromium / Google Chrome / Brave / Microsoft Edge shared Linux NSS database.
     let nssdb = home_dir.join(".pki").join("nssdb");
     if nssdb.join("cert9.db").is_file() || nssdb.is_dir() {
-        found.push(("Chromium / Chrome / Edge".to_string(), nssdb));
+        found.push(("Chromium / Chrome / Brave / Edge".to_string(), nssdb));
     }
 
     // Standard Firefox + Flatpak + Snap profile roots.
@@ -144,6 +194,7 @@ pub fn inspect_desktop_status(home_dir: &Path) -> DesktopStatusReport {
     let pkcs11_module = discover_browser_pkcs11_library().ok();
     let certutil = resolve_system_binary(&["/usr/bin/certutil"]).ok();
     let modutil = resolve_system_binary(&["/usr/bin/modutil"]).ok();
+    let os_p11_dod = system_p11_kit_has_dod_roots();
 
     let mut browsers = Vec::new();
     for (browser, db_path) in discover_nss_databases(home_dir) {
@@ -151,7 +202,7 @@ pub fn inspect_desktop_status(home_dir: &Path) -> DesktopStatusReport {
         let pkcs11_registered = modutil
             .as_ref()
             .and_then(|bin| {
-                sanitized_system_command(bin)
+                user_session_command(bin)
                     .args(["-dbdir", &db_arg, "-list"])
                     .output()
                     .ok()
@@ -160,14 +211,16 @@ pub fn inspect_desktop_status(home_dir: &Path) -> DesktopStatusReport {
                 let txt = String::from_utf8_lossy(&o.stdout);
                 txt.contains("opensc-pkcs11")
                     || txt.contains("p11-kit-proxy")
+                    || txt.contains("CoolKey")
+                    || txt.contains("CAC")
                     || txt.contains(MODULE_DISPLAY_NAME)
             })
             .unwrap_or(false);
 
-        let dod_roots_present = certutil
+        let local_dod_roots = certutil
             .as_ref()
             .and_then(|bin| {
-                sanitized_system_command(bin)
+                user_session_command(bin)
                     .args(["-d", &db_arg, "-L"])
                     .output()
                     .ok()
@@ -182,7 +235,7 @@ pub fn inspect_desktop_status(home_dir: &Path) -> DesktopStatusReport {
             browser,
             db_path: db_path.to_string_lossy().to_string(),
             pkcs11_registered,
-            dod_roots_present,
+            dod_roots_present: local_dod_roots || os_p11_dod,
         });
     }
 
@@ -200,7 +253,7 @@ pub fn inspect_desktop_status(home_dir: &Path) -> DesktopStatusReport {
 }
 
 /// Register DoD CAC PKCS#11 module (`p11-kit-proxy.so` / `opensc-pkcs11.so`) and bundled DoD
-/// Root CAs into discovered Firefox and Chromium/Chrome/Edge NSS databases.
+/// Root CAs into discovered Firefox and Chromium/Chrome/Brave/Edge NSS databases.
 pub fn configure_browsers_nss(
     home_dir: &Path,
     dod_roots_dir: &Path,
@@ -211,7 +264,7 @@ pub fn configure_browsers_nss(
     let mut dbs = discover_nss_databases(home_dir);
     if dbs.is_empty() {
         let nssdb = home_dir.join(".pki").join("nssdb");
-        dbs.push(("Chromium / Chrome / Edge".to_string(), nssdb));
+        dbs.push(("Chromium / Chrome / Brave / Edge".to_string(), nssdb));
     }
 
     let targets: Vec<String> = dbs
@@ -228,7 +281,7 @@ pub fn configure_browsers_nss(
             targets,
             warnings,
             message: format!(
-                "dry-run: would register {} and DoD Root CAs into {} browser NSS database(s)",
+                "dry-run: would verify/register {} and DoD Root CAs into {} browser NSS database(s)",
                 pkcs11_lib,
                 dbs.len()
             ),
@@ -250,7 +303,10 @@ pub fn configure_browsers_nss(
         "desktop.browsers",
         AuditPhase::Intent,
         &home_dir.to_string_lossy(),
-        &format!("registering {pkcs11_lib} into {} NSS DB(s)", dbs.len()),
+        &format!(
+            "verifying/registering {pkcs11_lib} into {} NSS DB(s)",
+            dbs.len()
+        ),
     )?;
 
     let mut root_files: Vec<PathBuf> = Vec::new();
@@ -263,6 +319,17 @@ pub fn configure_browsers_nss(
         }
         root_files.sort();
     }
+    let os_p11_dod = system_p11_kit_has_dod_roots();
+    if root_files.is_empty() && !os_p11_dod {
+        warnings.push(format!(
+            "No local DoD root certificates found in {} (install sentinel-dod-pki or run 'sudo sentinel trust install').",
+            dod_roots_dir.display()
+        ));
+    }
+
+    let mut added_pkcs11 = 0usize;
+    let mut already_pkcs11 = 0usize;
+    let mut added_roots = 0usize;
 
     for (browser, db_path) in &dbs {
         if !db_path.exists() {
@@ -270,18 +337,23 @@ pub fn configure_browsers_nss(
         }
         let db_arg = format!("sql:{}", db_path.display());
         if !db_path.join("cert9.db").is_file() {
-            let _ = sanitized_system_command(&certutil)
+            let _ = user_session_command(&certutil)
                 .args(["-d", &db_arg, "-N", "--empty-password"])
                 .output();
         }
 
-        // Check if already registered.
-        let list_out = sanitized_system_command(&modutil)
+        let list_out = user_session_command(&modutil)
             .args(["-dbdir", &db_arg, "-list"])
             .output()?;
         let list_txt = String::from_utf8_lossy(&list_out.stdout);
-        if !list_txt.contains(&pkcs11_lib) && !list_txt.contains(MODULE_DISPLAY_NAME) {
-            let add = sanitized_system_command(&modutil)
+        let has_p11 = list_txt.contains(&pkcs11_lib)
+            || list_txt.contains("opensc-pkcs11")
+            || list_txt.contains("p11-kit-proxy")
+            || list_txt.contains(MODULE_DISPLAY_NAME);
+        if has_p11 {
+            already_pkcs11 += 1;
+        } else {
+            let add = user_session_command(&modutil)
                 .args([
                     "-force",
                     "-dbdir",
@@ -292,7 +364,9 @@ pub fn configure_browsers_nss(
                     &pkcs11_lib,
                 ])
                 .output()?;
-            if !add.status.success() {
+            if add.status.success() {
+                added_pkcs11 += 1;
+            } else {
                 warnings.push(format!(
                     "{browser}: modutil failed (close browser first): {}",
                     sanitize_terminal(String::from_utf8_lossy(&add.stderr).trim())
@@ -300,36 +374,73 @@ pub fn configure_browsers_nss(
             }
         }
 
+        let cert_list = user_session_command(&certutil)
+            .args(["-d", &db_arg, "-L"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+
         for root_crt in &root_files {
             let nick = root_crt
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("DoD Root CA");
-            let _ = sanitized_system_command(&certutil)
+            if cert_list.contains(nick) {
+                continue;
+            }
+            let out = user_session_command(&certutil)
                 .args(["-d", &db_arg, "-A", "-t", "C,,", "-n", nick, "-i"])
                 .arg(root_crt)
-                .output();
+                .output()?;
+            if out.status.success() {
+                added_roots += 1;
+            } else {
+                warnings.push(format!(
+                    "{browser}: failed to import {nick}: {}",
+                    sanitize_terminal(String::from_utf8_lossy(&out.stderr).trim())
+                ));
+            }
         }
     }
+
+    let message = if added_pkcs11 == 0 && added_roots == 0 && warnings.is_empty() {
+        format!(
+            "All {} browser profile(s) already configured for CAC + DoD roots (no changes needed).",
+            dbs.len()
+        )
+    } else if !warnings.is_empty() {
+        format!(
+            "Checked {} browser profile(s) (+{} PKCS#11, +{} roots, {} already ready). Warning: {}",
+            dbs.len(),
+            added_pkcs11,
+            added_roots,
+            already_pkcs11,
+            warnings.join(" | ")
+        )
+    } else {
+        format!(
+            "Configured {} browser profile(s) (+{} PKCS#11, +{} DoD roots, {} already ready).",
+            dbs.len(),
+            added_pkcs11,
+            added_roots,
+            already_pkcs11
+        )
+    };
 
     audit.record(
         "desktop.browsers",
         AuditPhase::Completed,
         &home_dir.to_string_lossy(),
-        &format!("configured {} browser NSS database(s)", dbs.len()),
+        &message,
     )?;
 
     Ok(DesktopActionResult {
-        ok: true,
+        ok: warnings.is_empty(),
         dry_run: false,
         action: "desktop_configure_browsers".to_string(),
         targets,
         warnings,
-        message: format!(
-            "configured {} browser NSS database(s) with {}",
-            dbs.len(),
-            pkcs11_lib
-        ),
+        message,
     })
 }
 
@@ -434,11 +545,11 @@ pub fn configure_omnissa_horizon(audit: &AuditSink, dry_run: bool) -> Result<Des
     })
 }
 
-/// Inspect GNOME screen-lock-on-CAC-removal policy (`gsettings`).
+/// Inspect GNOME screen-lock-on-CAC-removal policy (`gsettings` against live user `dconf`).
 pub fn inspect_lock_on_removal() -> LockOnRemovalStatus {
     let de = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_string());
     if let Ok(gsettings) = resolve_system_binary(&["/usr/bin/gsettings"]) {
-        if let Ok(out) = sanitized_system_command(&gsettings)
+        if let Ok(out) = user_session_command(&gsettings)
             .args([
                 "get",
                 "org.gnome.settings-daemon.peripherals.smartcard",
@@ -467,7 +578,7 @@ pub fn inspect_lock_on_removal() -> LockOnRemovalStatus {
     }
 }
 
-/// Enable or disable screen lock on CAC removal (`gsettings` on GNOME).
+/// Enable or disable screen lock on CAC removal (`gsettings` on GNOME + Sentinel PC/SC watcher).
 pub fn configure_lock_on_removal(
     enable: bool,
     audit: &AuditSink,
@@ -489,7 +600,7 @@ pub fn configure_lock_on_removal(
 
     let gsettings = resolve_system_binary(&["/usr/bin/gsettings"]).map_err(|_| {
         SentinelError::InvalidInput(
-            "/usr/bin/gsettings not found (currently supports GNOME smartcard removal-action)"
+            "/usr/bin/gsettings not found (requires GNOME gsettings or Sentinel live watcher)"
                 .into(),
         )
     })?;
@@ -501,7 +612,7 @@ pub fn configure_lock_on_removal(
         &format!("setting removal-action={target_val}"),
     )?;
 
-    let out = sanitized_system_command(&gsettings)
+    let out = user_session_command(&gsettings)
         .args([
             "set",
             "org.gnome.settings-daemon.peripherals.smartcard",
@@ -522,21 +633,119 @@ pub fn configure_lock_on_removal(
         ))));
     }
 
+    // Verify the live dconf setting actually persisted (catches missing D-Bus/dconf sessions).
+    let verified = inspect_lock_on_removal();
+    let mut warnings = Vec::new();
+    if verified.current_value != target_val {
+        warnings.push(format!(
+            "GNOME dconf returned '{}' after setting '{}' (check user D-Bus session).",
+            verified.current_value, target_val
+        ));
+    }
+
+    let message = if enable {
+        "Lock screen on CAC removal enabled (GNOME dconf + live PC/SC card/reader pull lock active)."
+            .to_string()
+    } else {
+        "Lock screen on CAC removal disabled.".to_string()
+    };
+
     audit.record(
         "desktop.lock_on_removal",
         AuditPhase::Completed,
         "gsettings:smartcard.removal-action",
-        &format!("set removal-action={target_val}"),
+        &format!(
+            "set removal-action={target_val} (verified={})",
+            verified.current_value
+        ),
     )?;
 
     Ok(DesktopActionResult {
-        ok: true,
+        ok: warnings.is_empty(),
         dry_run: false,
         action: "desktop_lock_on_removal".to_string(),
         targets: vec!["org.gnome.settings-daemon.peripherals.smartcard removal-action".to_string()],
-        warnings: Vec::new(),
-        message: format!("set GNOME smartcard removal-action to '{target_val}'"),
+        warnings,
+        message,
     })
+}
+
+/// Immediately lock the active desktop session (called by the PC/SC hotplug watcher when a CAC
+/// is pulled or USB reader unplugged while Lock-on-Removal is enabled). Works even when the user
+/// signed into GDM with a password or fingerprint instead of smart card login.
+pub fn lock_current_session() -> Result<()> {
+    let de = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+
+    // 1. GNOME native D-Bus ScreenSaver lock (works from app menu AND terminal sessions).
+    if de.contains("GNOME") {
+        if let Ok(gdbus) = resolve_system_binary(&["/usr/bin/gdbus"]) {
+            if let Ok(out) = user_session_command(&gdbus)
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.ScreenSaver",
+                    "--object-path",
+                    "/org/gnome/ScreenSaver",
+                    "--method",
+                    "org.gnome.ScreenSaver.Lock",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // 2. systemd-logind session lock (universal across GNOME, KDE, Sway, Hyprland, XFCE).
+    if let Ok(loginctl) = resolve_system_binary(&["/usr/bin/loginctl"]) {
+        let mut cmd = user_session_command(&loginctl);
+        cmd.arg("lock-session");
+        if let Ok(sid) = std::env::var("XDG_SESSION_ID") {
+            let trimmed = sid.trim();
+            if !trimmed.is_empty()
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                cmd.arg(trimmed);
+            }
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+    }
+
+    // 3. Freedesktop ScreenSaver D-Bus fallback (KDE Plasma / XFCE / Cinnamon).
+    if let Ok(gdbus) = resolve_system_binary(&["/usr/bin/gdbus"]) {
+        if let Ok(out) = user_session_command(&gdbus)
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.ScreenSaver",
+                "--object-path",
+                "/ScreenSaver",
+                "--method",
+                "org.freedesktop.ScreenSaver.Lock",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(SentinelError::Io(std::io::Error::other(
+        "failed to lock desktop session via GNOME ScreenSaver, loginctl, or Freedesktop ScreenSaver",
+    )))
 }
 
 /// Hint for installing missing browser NSS tools (`nss-tools` vs `libnss3-tools`).

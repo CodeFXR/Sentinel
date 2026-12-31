@@ -22,9 +22,12 @@ use sentinel_core::agent::{
     prompt_pin_via_system_pinentry, start_zero_trust_agent,
 };
 use sentinel_core::audit::AuditSink;
-use sentinel_core::card::{change_card_pin, inspect_card};
+use sentinel_core::card::{
+    CardWatchEvent, CardWatcherHandle, change_card_pin, inspect_card, start_card_watcher,
+};
 use sentinel_core::desktop::{
     configure_browsers_nss, configure_lock_on_removal, inspect_desktop_status,
+    inspect_lock_on_removal, lock_current_session,
 };
 use sentinel_core::doctor::{CheckStatus, run_doctor};
 use sentinel_core::platform::{PathLayout, detect_platform};
@@ -35,6 +38,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +50,8 @@ thread_local! {
 
 struct GuiController {
     agent_handle: Mutex<Option<ZeroTrustAgentHandle>>,
+    card_watcher: Mutex<Option<CardWatcherHandle>>,
+    lock_on_removal_enabled: AtomicBool,
     pin_prompt_lock: Mutex<()>,
     events: Mutex<Vec<AgentActivityEvent>>,
     socket_path: PathBuf,
@@ -71,6 +77,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ctrl = Arc::new(GuiController {
         agent_handle: Mutex::new(None),
+        card_watcher: Mutex::new(None),
+        lock_on_removal_enabled: AtomicBool::new(false),
         pin_prompt_lock: Mutex::new(()),
         events: Mutex::new(Vec::new()),
         socket_path,
@@ -79,13 +87,28 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // Non-blocking startup worker: read card FIRST (~300ms), update UI immediately,
-    // THEN start Zero Trust Agent (zero PC/SC contention, instant first paint!).
+    // read live lock-on-removal state, start Zero Trust Agent, then start 0%-CPU
+    // PC/SC hotplug watcher for live insert/removal and screen lock on card pull.
     {
         let weak = ui.as_weak();
         let c = Arc::clone(&ctrl);
         std::thread::spawn(move || {
             refresh_card_sync(weak.clone());
-            start_agent_for_gui_sync(weak, c, 0);
+            let lock_status = inspect_lock_on_removal();
+            c.lock_on_removal_enabled
+                .store(lock_status.enabled, Ordering::SeqCst);
+            let w_lock = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = w_lock.upgrade() {
+                    app.set_lock_on_removal_enabled(lock_status.enabled);
+                    app.set_lock_on_removal_detail(SharedString::from(format!(
+                        "{} ({})",
+                        lock_status.current_value, lock_status.desktop_env
+                    )));
+                }
+            });
+            start_agent_for_gui_sync(weak.clone(), Arc::clone(&c), 0);
+            start_hotplug_watcher(weak, c);
         });
     }
 
@@ -348,8 +371,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let c = Arc::clone(&ctrl);
         ui.on_configure_browsers(move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_configuring_browsers(true);
+            }
             let home = c.home_dir.clone();
-            let roots = c.paths.pki_dir.join("dod").join("roots");
+            let roots = resolve_dod_roots_dir(&c.paths);
             let audit = AuditSink::new(c.paths.audit_log.clone());
             let w = weak.clone();
             let c2 = Arc::clone(&c);
@@ -357,9 +383,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 let res = configure_browsers_nss(&home, &roots, &audit, false);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = w.upgrade() {
+                        app.set_configuring_browsers(false);
                         match res {
                             Ok(r) => {
-                                app.set_banner_tone(SharedString::from("pass"));
+                                let tone = if r.warnings.is_empty() {
+                                    "pass"
+                                } else {
+                                    "warn"
+                                };
+                                app.set_banner_tone(SharedString::from(tone));
                                 app.set_banner_text(SharedString::from(r.message));
                                 let w2 = w.clone();
                                 std::thread::spawn(move || refresh_admin_sync(w2, c2));
@@ -384,21 +416,39 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_toggle_lock_on_removal(move || {
             let currently_enabled = weak
                 .upgrade()
-                .map(|a| a.get_lock_on_removal_enabled())
+                .map(|a| {
+                    a.set_toggling_lock(true);
+                    a.get_lock_on_removal_enabled()
+                })
                 .unwrap_or(false);
+            let next_enable = !currently_enabled;
             let audit = AuditSink::new(c.paths.audit_log.clone());
             let w = weak.clone();
             let c2 = Arc::clone(&c);
             std::thread::spawn(move || {
-                let res = configure_lock_on_removal(!currently_enabled, &audit, false);
+                let res = configure_lock_on_removal(next_enable, &audit, false);
+                let live_status = inspect_lock_on_removal();
+                if res.is_ok() {
+                    c2.lock_on_removal_enabled
+                        .store(next_enable, Ordering::SeqCst);
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = w.upgrade() {
+                        app.set_toggling_lock(false);
                         match res {
                             Ok(r) => {
-                                app.set_banner_tone(SharedString::from("pass"));
+                                app.set_lock_on_removal_enabled(next_enable);
+                                app.set_lock_on_removal_detail(SharedString::from(format!(
+                                    "{} ({})",
+                                    live_status.current_value, live_status.desktop_env
+                                )));
+                                let tone = if r.warnings.is_empty() {
+                                    "pass"
+                                } else {
+                                    "warn"
+                                };
+                                app.set_banner_tone(SharedString::from(tone));
                                 app.set_banner_text(SharedString::from(r.message));
-                                let w2 = w.clone();
-                                std::thread::spawn(move || refresh_admin_sync(w2, c2));
                             }
                             Err(e) => {
                                 app.set_banner_tone(SharedString::from("danger"));
@@ -415,12 +465,66 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let run_res = ui.run();
 
+    if let Ok(mut guard) = ctrl.card_watcher.lock() {
+        if let Some(w) = guard.take() {
+            w.stop();
+        }
+    }
     if let Ok(mut guard) = ctrl.agent_handle.lock() {
         if let Some(h) = guard.take() {
             h.stop();
         }
     }
     run_res
+}
+
+fn resolve_dod_roots_dir(paths: &PathLayout) -> PathBuf {
+    let default_roots = paths.pki_dir.join("dod").join("roots");
+    if default_roots.is_dir() {
+        return default_roots;
+    }
+    // Support running from the development build tree even when launched from the app menu (CWD=$HOME).
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            let cand = ancestor.join("pki").join("dod").join("roots");
+            if cand.is_dir() {
+                return cand;
+            }
+        }
+    }
+    default_roots
+}
+
+fn start_hotplug_watcher(weak: slint::Weak<SentinelApp>, ctrl: Arc<GuiController>) {
+    let w_cb = weak.clone();
+    let c_cb = Arc::clone(&ctrl);
+    if let Ok(handle) = start_card_watcher(move |ev| match ev {
+        CardWatchEvent::Inserted { .. } => {
+            let w_ui = w_cb.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = w_ui.upgrade() {
+                    app.set_loading_card(true);
+                }
+            });
+            refresh_card_sync(w_cb.clone());
+        }
+        CardWatchEvent::Removed { .. } => {
+            // Immediately zeroize all cached per-host Zero Trust PINs when the CAC is pulled.
+            if let Ok(guard) = c_cb.agent_handle.lock() {
+                if let Some(agent) = guard.as_ref() {
+                    agent.lock_now();
+                }
+            }
+            if c_cb.lock_on_removal_enabled.load(Ordering::SeqCst) {
+                let _ = lock_current_session();
+            }
+            refresh_card_sync(w_cb.clone());
+        }
+    }) {
+        if let Ok(mut guard) = ctrl.card_watcher.lock() {
+            *guard = Some(handle);
+        }
+    }
 }
 
 fn start_agent_for_gui_sync(
@@ -450,6 +554,7 @@ fn start_agent_for_gui_sync(
 
         let key_label = req.key_label.clone();
         let algo = req.algorithm.clone();
+        let target_host = req.target_host.clone().unwrap_or_default();
         let warn_msg = if req.final_try_warning {
             "WARNING: FINAL PIN ATTEMPT REMAINING.".to_string()
         } else if req.retries_low_warning {
@@ -469,6 +574,7 @@ fn start_agent_for_gui_sync(
             };
             dlg.set_key_label(SharedString::from(key_label));
             dlg.set_algorithm(SharedString::from(algo));
+            dlg.set_target_host(SharedString::from(target_host));
             dlg.set_warning_text(SharedString::from(warn_msg));
 
             let dlg_w1 = dlg.as_weak();
@@ -709,9 +815,14 @@ fn refresh_card_sync(weak: slint::Weak<SentinelApp>) {
 /// verification ONLY when the user opens Admin Tools.
 fn refresh_admin_sync(weak: slint::Weak<SentinelApp>, ctrl: Arc<GuiController>) {
     let platform = detect_platform();
-    let pki_dir = ctrl.paths.pki_dir.join("dod");
+    let pki_dir = resolve_dod_roots_dir(&ctrl.paths)
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctrl.paths.pki_dir.join("dod"));
     let pki_res = inspect_pki_bundle(&pki_dir, &platform, &ctrl.paths.sssd_ca_db, 180).ok();
     let desktop = inspect_desktop_status(&ctrl.home_dir);
+    ctrl.lock_on_removal_enabled
+        .store(desktop.lock_on_removal.enabled, Ordering::SeqCst);
     let doctor = run_doctor(&ctrl.paths);
     let audit = AuditSink::new(ctrl.paths.audit_log.clone())
         .verify_chain()

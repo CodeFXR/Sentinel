@@ -19,7 +19,7 @@
 use crate::audit::{AuditPhase, AuditSink};
 use crate::card::read_pin_from_tty;
 use crate::error::{Result, SentinelError};
-use crate::fips::sha256_bytes;
+use crate::fips::{sha256_bytes, sha256_hex};
 use crate::platform::current_euid;
 use crate::security::{
     PinBuffer, resolve_system_binary, sanitize_terminal, validate_trusted_system_library,
@@ -28,6 +28,7 @@ use crate::ssh::discover_pkcs11_library;
 use libloading::{Library, Symbol};
 use serde::Serialize;
 use sha2::{Digest, Sha384, Sha512};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -51,6 +52,8 @@ const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
 const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 const SSH_AGENTC_REMOVE_ALL_IDENTITIES: u8 = 19;
 const SSH_AGENTC_LOCK: u8 = 22;
+const SSH_AGENTC_EXTENSION: u8 = 27;
+const SSH_AGENT_EXTENSION_FAILURE: u8 = 28;
 
 const SSH_AGENT_RSA_SHA2_256: u32 = 0x02;
 const SSH_AGENT_RSA_SHA2_512: u32 = 0x04;
@@ -224,6 +227,7 @@ pub struct AgentSignPrompt {
     pub key_label: String,
     pub token_label: String,
     pub algorithm: String,
+    pub target_host: Option<String>,
     pub final_try_warning: bool,
     pub retries_low_warning: bool,
     pub peer_pid: i32,
@@ -283,8 +287,80 @@ pub struct AgentIdentity {
 
 struct CachedPin {
     pin: PinBuffer,
-    token_serial: String,
+    hostkey_fp: Option<String>,
     expires_at: Instant,
+}
+
+#[derive(Default)]
+struct ScopedPinCache {
+    entries: HashMap<String, CachedPin>,
+}
+
+impl ScopedPinCache {
+    fn get_valid(&mut self, scope_key: &str, hostkey_fp: Option<&str>) -> Option<PinBuffer> {
+        let now = Instant::now();
+        // Scrub and prune any expired entries opportunistically.
+        let expired_keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, v)| now >= v.expires_at)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired_keys {
+            if let Some(mut v) = self.entries.remove(&k) {
+                v.pin.scrub();
+            }
+        }
+
+        let entry = self.entries.get_mut(scope_key)?;
+        // If OpenSSH bound a hostkey and it conflicts with the cached hostkey for this alias,
+        // fail closed by invalidating and forcing a fresh PIN prompt.
+        if let Some(fp) = hostkey_fp {
+            if let Some(ref cached_fp) = entry.hostkey_fp {
+                if cached_fp != fp {
+                    if let Some(mut stale) = self.entries.remove(scope_key) {
+                        stale.pin.scrub();
+                    }
+                    return None;
+                }
+            } else {
+                entry.hostkey_fp = Some(fp.to_string());
+            }
+        }
+        Some(PinBuffer::from_bytes(entry.pin.expose_bytes().to_vec()))
+    }
+
+    fn insert(
+        &mut self,
+        scope_key: String,
+        pin: PinBuffer,
+        hostkey_fp: Option<String>,
+        expires_at: Instant,
+    ) {
+        if let Some(mut prev) = self.entries.remove(&scope_key) {
+            prev.pin.scrub();
+        }
+        self.entries.insert(
+            scope_key,
+            CachedPin {
+                pin,
+                hostkey_fp,
+                expires_at,
+            },
+        );
+    }
+
+    fn clear_all(&mut self) {
+        for (_, mut entry) in self.entries.drain() {
+            entry.pin.scrub();
+        }
+    }
+}
+
+impl Drop for ScopedPinCache {
+    fn drop(&mut self) {
+        self.clear_all();
+    }
 }
 
 struct Pkcs11Module {
@@ -882,7 +958,7 @@ pub struct ZeroTrustAgentHandle {
     pub socket_path: PathBuf,
     stop: Arc<AtomicBool>,
     pin_timeout_secs: Arc<AtomicU64>,
-    cached_pin: Arc<Mutex<Option<CachedPin>>>,
+    cached_pins: Arc<Mutex<ScopedPinCache>>,
 }
 
 impl ZeroTrustAgentHandle {
@@ -899,12 +975,10 @@ impl ZeroTrustAgentHandle {
         self.pin_timeout_secs.load(Ordering::SeqCst)
     }
 
-    /// Immediately zeroize and discard any cached `PinBuffer`.
+    /// Immediately zeroize and discard all cached per-host `PinBuffer` entries.
     pub fn lock_now(&self) {
-        if let Ok(mut guard) = self.cached_pin.lock() {
-            if let Some(mut c) = guard.take() {
-                c.pin.scrub();
-            }
+        if let Ok(mut guard) = self.cached_pins.lock() {
+            guard.clear_all();
         }
     }
 
@@ -937,13 +1011,13 @@ pub fn start_zero_trust_agent(
 
     let stop = Arc::new(AtomicBool::new(false));
     let pin_timeout_secs = Arc::new(AtomicU64::new(config.pin_timeout_secs));
-    let cached_pin: Arc<Mutex<Option<CachedPin>>> = Arc::new(Mutex::new(None));
+    let cached_pins = Arc::new(Mutex::new(ScopedPinCache::default()));
 
     let handle = ZeroTrustAgentHandle {
         socket_path: config.socket_path.clone(),
         stop: Arc::clone(&stop),
         pin_timeout_secs: Arc::clone(&pin_timeout_secs),
-        cached_pin: Arc::clone(&cached_pin),
+        cached_pins: Arc::clone(&cached_pins),
     };
 
     let sock_for_thread = config.socket_path.clone();
@@ -975,7 +1049,7 @@ pub fn start_zero_trust_agent(
                         let prompt_c = Arc::clone(&pin_prompt);
                         let ev_c = on_event.clone();
                         let timeout_c = Arc::clone(&pin_timeout_secs);
-                        let cache_c = Arc::clone(&cached_pin);
+                        let cache_c = Arc::clone(&cached_pins);
                         let audit_c = audit.clone();
                         let sock_c = sock_for_thread.clone();
                         std::thread::spawn(move || {
@@ -1111,8 +1185,13 @@ pub fn prompt_pin_via_system_pinentry(req: &AgentSignPrompt) -> Result<Option<Pi
     } else {
         ""
     };
+    let host_phrase = req
+        .target_host
+        .as_deref()
+        .map(|h| format!(" on {}", sanitize_terminal(h)))
+        .unwrap_or_default();
     let desc = format!(
-        "Authorize SSH / sudo signature with {} ({}).{warn_suffix}",
+        "Authorize SSH / sudo signature{host_phrase} with {} ({}).{warn_suffix}",
         sanitize_terminal(&req.key_label),
         sanitize_terminal(&req.algorithm)
     );
@@ -1323,10 +1402,13 @@ fn handle_agent_connection(
     pin_prompt: &PinPromptFn,
     on_event: &Option<ActivityEventFn>,
     pin_timeout_secs: &Arc<AtomicU64>,
-    cached_pin: &Arc<Mutex<Option<CachedPin>>>,
+    cached_pins: &Arc<Mutex<ScopedPinCache>>,
     audit: &AuditSink,
     socket_path: &Path,
 ) {
+    let peer_target = resolve_peer_ssh_target(peer_pid);
+    let mut bound_hostkey_fp: Option<String> = None;
+
     while let Ok((msg_type, payload)) = read_agent_message(&mut stream) {
         let reply = match msg_type {
             SSH_AGENTC_REQUEST_IDENTITIES => {
@@ -1337,22 +1419,28 @@ fn handle_agent_connection(
                     .unwrap_or_default();
                 encode_identities_answer(&ids)
             }
+            SSH_AGENTC_EXTENSION => {
+                if let Some(fp) = parse_session_bind_hostkey_fp(&payload) {
+                    bound_hostkey_fp = Some(fp);
+                }
+                vec![SSH_AGENT_EXTENSION_FAILURE]
+            }
             SSH_AGENTC_SIGN_REQUEST => handle_sign_request(
                 &payload,
                 peer_pid,
+                peer_target.as_deref(),
+                bound_hostkey_fp.as_deref(),
                 module,
                 pin_prompt,
                 on_event,
                 pin_timeout_secs,
-                cached_pin,
+                cached_pins,
                 audit,
                 socket_path,
             ),
             SSH_AGENTC_LOCK | SSH_AGENTC_REMOVE_ALL_IDENTITIES => {
-                if let Ok(mut guard) = cached_pin.lock() {
-                    if let Some(mut c) = guard.take() {
-                        c.pin.scrub();
-                    }
+                if let Ok(mut guard) = cached_pins.lock() {
+                    guard.clear_all();
                 }
                 vec![SSH_AGENT_SUCCESS]
             }
@@ -1365,15 +1453,146 @@ fn handle_agent_connection(
     }
 }
 
+/// Extract the target SSH host from `/proc/<pid>/cmdline` for a same-UID peer process
+/// so timed PIN caches stay strictly isolated per target server and never bleed across hosts.
+fn resolve_peer_ssh_target(peer_pid: i32) -> Option<String> {
+    if peer_pid <= 0 {
+        return None;
+    }
+    let raw = fs::read(format!("/proc/{peer_pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect();
+    parse_ssh_cmdline_target(&args)
+}
+
+fn parse_ssh_cmdline_target(args: &[String]) -> Option<String> {
+    let bin = Path::new(args.first()?.as_str())
+        .file_name()
+        .and_then(|n| n.to_str())?
+        .to_ascii_lowercase();
+
+    if bin == "scp" {
+        for arg in args.iter().skip(1) {
+            if arg.starts_with('-') || arg.starts_with('/') || arg.starts_with('.') {
+                continue;
+            }
+            if let Some((left, _)) = arg.split_once(':') {
+                let host = normalize_target_host(left);
+                if !host.is_empty() {
+                    return Some(host);
+                }
+            }
+        }
+        return None;
+    }
+
+    if bin != "ssh" && bin != "sftp" {
+        return None;
+    }
+
+    // OpenSSH options that consume a following argument token.
+    const OPTS_WITH_ARG: &[char] = &[
+        'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'P', 'p', 'Q',
+        'R', 'S', 'W', 'w',
+    ];
+
+    let mut i = 1usize;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_double_dash {
+            if tok == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() >= 2 {
+                let flag_chars: Vec<char> = tok[1..].chars().collect();
+                if let Some(&first) = flag_chars.first() {
+                    if OPTS_WITH_ARG.contains(&first) {
+                        // Separate arg only when option is not bundled (e.g., `-p 22` vs `-p22`).
+                        if flag_chars.len() == 1 {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+
+        let host = normalize_target_host(tok);
+        if !host.is_empty() {
+            return Some(host);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn normalize_target_host(raw: &str) -> String {
+    let without_scheme = raw.strip_prefix("ssh://").unwrap_or(raw);
+    let after_at = without_scheme
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(without_scheme);
+    let host_part = if let Some(rest) = after_at.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if after_at.matches(':').count() == 1 {
+        after_at.split(':').next().unwrap_or(after_at)
+    } else {
+        after_at
+    };
+    sanitize_terminal(host_part.trim()).to_ascii_lowercase()
+}
+
+fn parse_session_bind_hostkey_fp(payload: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    let ext_name = read_ssh_string(payload, &mut pos).ok()?;
+    if ext_name != b"session-bind@openssh.com" {
+        return None;
+    }
+    let hostkey_blob = read_ssh_string(payload, &mut pos).ok()?;
+    if hostkey_blob.is_empty() {
+        return None;
+    }
+    let digest = sha256_hex(hostkey_blob).ok()?;
+    Some(digest.chars().take(16).collect())
+}
+
+fn build_pin_cache_scope(
+    token_serial: &str,
+    peer_target: Option<&str>,
+    bound_hostkey_fp: Option<&str>,
+    peer_pid: i32,
+) -> String {
+    let scope = if let Some(h) = peer_target {
+        format!("host:{h}")
+    } else if let Some(fp) = bound_hostkey_fp {
+        format!("hostkey:{fp}")
+    } else {
+        format!("pid:{peer_pid}")
+    };
+    format!("{token_serial}::{scope}")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_sign_request(
     payload: &[u8],
     peer_pid: i32,
+    peer_target: Option<&str>,
+    bound_hostkey_fp: Option<&str>,
     module: &Arc<Mutex<Pkcs11Module>>,
     pin_prompt: &PinPromptFn,
     on_event: &Option<ActivityEventFn>,
     pin_timeout_secs: &Arc<AtomicU64>,
-    cached_pin: &Arc<Mutex<Option<CachedPin>>>,
+    cached_pins: &Arc<Mutex<ScopedPinCache>>,
     audit: &AuditSink,
     socket_path: &Path,
 ) -> Vec<u8> {
@@ -1407,6 +1626,16 @@ fn handle_sign_request(
         identity.key_type.as_str()
     };
 
+    let host_label = peer_target
+        .map(ToString::to_string)
+        .or_else(|| bound_hostkey_fp.map(|fp| format!("hostkey:{fp}")));
+    let scope_key = build_pin_cache_scope(
+        &identity.token_serial,
+        peer_target,
+        bound_hostkey_fp,
+        peer_pid,
+    );
+
     if locked {
         emit_event(
             on_event,
@@ -1428,23 +1657,13 @@ fn handle_sign_request(
     let timeout_secs = pin_timeout_secs.load(Ordering::SeqCst);
     let mut from_cache = false;
     let pin_opt: Option<PinBuffer> = if timeout_secs > 0 {
-        if let Ok(mut guard) = cached_pin.lock() {
-            if let Some(ref c) = *guard {
-                if Instant::now() < c.expires_at && c.token_serial == identity.token_serial {
-                    from_cache = true;
-                    Some(PinBuffer::from_bytes(c.pin.expose_bytes().to_vec()))
-                } else {
-                    if let Some(mut expired) = guard.take() {
-                        expired.pin.scrub();
-                    }
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        cached_pins
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.get_valid(&scope_key, bound_hostkey_fp))
+            .inspect(|_| {
+                from_cache = true;
+            })
     } else {
         None
     };
@@ -1456,6 +1675,7 @@ fn handle_sign_request(
                 key_label: identity.comment.clone(),
                 token_label: identity.token_label.clone(),
                 algorithm: algo_label.to_string(),
+                target_host: host_label.clone(),
                 final_try_warning: final_try,
                 retries_low_warning: low_try,
                 peer_pid,
@@ -1463,19 +1683,26 @@ fn handle_sign_request(
             match (pin_prompt)(&prompt_req) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
+                    let target_suffix = host_label
+                        .as_deref()
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default();
                     emit_event(
                         on_event,
                         "sign",
                         &identity.comment,
                         algo_label,
                         "DENIED",
-                        "User cancelled PIN prompt",
+                        &format!("User cancelled PIN prompt{target_suffix}"),
                     );
                     audit.record_outcome_safe(
                         "agent.sign",
                         AuditPhase::Denied,
                         &socket_path.to_string_lossy(),
-                        &format!("user denied sign request for {}", identity.comment),
+                        &format!(
+                            "user denied sign request for {}{target_suffix}",
+                            identity.comment
+                        ),
                     );
                     return vec![SSH_AGENT_FAILURE];
                 }
@@ -1504,23 +1731,25 @@ fn handle_sign_request(
     match sign_res {
         Ok((algo_name, sig_bytes)) => {
             if timeout_secs > 0 && !from_cache {
-                if let Ok(mut guard) = cached_pin.lock() {
-                    if let Some(mut prev) = guard.take() {
-                        prev.pin.scrub();
-                    }
-                    *guard = Some(CachedPin {
-                        pin: PinBuffer::from_bytes(pin.expose_bytes().to_vec()),
-                        token_serial: identity.token_serial.clone(),
-                        expires_at: Instant::now() + Duration::from_secs(timeout_secs),
-                    });
+                if let Ok(mut guard) = cached_pins.lock() {
+                    guard.insert(
+                        scope_key.clone(),
+                        PinBuffer::from_bytes(pin.expose_bytes().to_vec()),
+                        bound_hostkey_fp.map(ToString::to_string),
+                        Instant::now() + Duration::from_secs(timeout_secs),
+                    );
                 }
             }
             drop(pin);
 
+            let target_prefix = host_label
+                .as_deref()
+                .map(|h| format!("{h} - "))
+                .unwrap_or_default();
             let detail = if from_cache {
-                format!("Approved via cached timer ({timeout_secs}s)")
+                format!("{target_prefix}Approved via host timer ({timeout_secs}s)")
             } else {
-                "Approved via fresh CAC PIN entry".to_string()
+                format!("{target_prefix}Approved via fresh CAC PIN")
             };
             emit_event(
                 on_event,
@@ -1535,18 +1764,17 @@ fn handle_sign_request(
                 AuditPhase::Completed,
                 &socket_path.to_string_lossy(),
                 &format!(
-                    "signed SSH challenge using {} ({algo_name}, cached={from_cache})",
-                    identity.comment
+                    "signed SSH challenge using {} ({algo_name}, target={}, cached={from_cache})",
+                    identity.comment,
+                    host_label.as_deref().unwrap_or("unknown")
                 ),
             );
             encode_sign_response(&algo_name, &sig_bytes)
         }
         Err(e) => {
-            // Never retain a cached PIN that failed authentication.
-            if let Ok(mut guard) = cached_pin.lock() {
-                if let Some(mut prev) = guard.take() {
-                    prev.pin.scrub();
-                }
+            // Never retain cached PINs after an authentication failure.
+            if let Ok(mut guard) = cached_pins.lock() {
+                guard.clear_all();
             }
             drop(pin);
             let msg = e.to_string();
@@ -1728,6 +1956,49 @@ mod tests {
 
         let resp = encode_sign_response("rsa-sha2-256", &[0xAA, 0xBB]);
         assert_eq!(resp[0], SSH_AGENT_SIGN_RESPONSE);
+    }
+
+    #[test]
+    fn parses_ssh_targets_and_isolates_pin_cache_per_server() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_ssh_cmdline_target(&s(&["ssh", "192.168.0.217", "sudo -k && sudo id"])),
+            Some("192.168.0.217".to_string())
+        );
+        assert_eq!(
+            parse_ssh_cmdline_target(&s(&[
+                "/usr/bin/ssh",
+                "-t",
+                "-o",
+                "ForwardAgent=yes",
+                "-p",
+                "2222",
+                "sentinel@192.168.122.74",
+                "sudo id"
+            ])),
+            Some("192.168.122.74".to_string())
+        );
+        assert_eq!(
+            parse_ssh_cmdline_target(&s(&["scp", "/tmp/a.pub", "codefxr@192.168.0.217:/tmp/"])),
+            Some("192.168.0.217".to_string())
+        );
+
+        let mut cache = ScopedPinCache::default();
+        let rocky = build_pin_cache_scope("TOK001", Some("192.168.0.217"), None, 100);
+        let ubuntu = build_pin_cache_scope("TOK001", Some("192.168.122.74"), None, 101);
+        cache.insert(
+            rocky.clone(),
+            PinBuffer::from_bytes(b"123456".to_vec()),
+            Some("fp_rocky".to_string()),
+            Instant::now() + Duration::from_secs(60),
+        );
+
+        // Same host + same hostkey hits cache; different host MUST miss!
+        assert!(cache.get_valid(&rocky, Some("fp_rocky")).is_some());
+        assert!(cache.get_valid(&ubuntu, None).is_none());
+        // Hostkey mismatch on same host alias invalidates and forces a fresh PIN prompt.
+        assert!(cache.get_valid(&rocky, Some("fp_impostor")).is_none());
+        assert!(cache.get_valid(&rocky, Some("fp_rocky")).is_none());
     }
 
     #[test]

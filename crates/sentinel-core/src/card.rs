@@ -38,8 +38,9 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::*;
 use zeroize::Zeroize;
@@ -64,7 +65,9 @@ const SCARD_PROTOCOL_T1: SCardDword = 0x0002;
 const SCARD_LEAVE_CARD: SCardDword = 0;
 const SCARD_RESET_CARD: SCardDword = 1;
 const SCARD_STATE_UNAWARE: SCardDword = 0x0000;
+const SCARD_STATE_CHANGED: SCardDword = 0x0002;
 const SCARD_STATE_PRESENT: SCardDword = 0x0020;
+const SCARD_E_TIMEOUT_U32: u32 = 0x8010_000A;
 
 #[repr(C)]
 struct SCardIoRequest {
@@ -1941,6 +1944,178 @@ pub fn parse_card_certificate(
         ca_issuers_urls,
         raw_der: der.to_vec(),
     })
+}
+
+/// Live smart card hotplug event emitted by [`start_card_watcher`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardWatchEvent {
+    Inserted { reader: String },
+    Removed { reader: String },
+}
+
+/// Handle to stop the background PC/SC `SCardGetStatusChange` event watcher cleanly.
+pub struct CardWatcherHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl CardWatcherHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CardWatcherHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Start a zero-polling background PC/SC watcher using `SCardGetStatusChange` +
+/// `\\?PnP?\Notification`. Detects both smart card insert/removal and USB reader unplug
+/// without acquiring `SCardConnect` or causing PC/SC transaction contention.
+pub fn start_card_watcher<F>(on_event: F) -> Result<CardWatcherHandle>
+where
+    F: Fn(CardWatchEvent) + Send + 'static,
+{
+    // Verify PC/SC library can be opened before spawning the thread.
+    let initial_ctx = PcscContext::open()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+
+    std::thread::Builder::new()
+        .name("sentinel-card-watcher".to_string())
+        .spawn(move || {
+            let mut ctx = initial_ctx;
+            let pnp_name = CString::new(r"\\?PnP?\Notification").expect("static pnp name");
+
+            let initial_readers = ctx.list_readers_status();
+            let mut last_present: Option<String> = initial_readers
+                .iter()
+                .find(|r| r.card_present)
+                .map(|r| r.name.clone());
+
+            while !stop_c.load(Ordering::SeqCst) {
+                let raw_names = ctx.reader_names();
+                let mut cnames: Vec<CString> = Vec::with_capacity(raw_names.len() + 1);
+                cnames.push(pnp_name.clone());
+                let mut display_names: Vec<String> = Vec::with_capacity(raw_names.len());
+                for r in &raw_names {
+                    if let Ok(cn) = CString::new(r.as_str()) {
+                        cnames.push(cn);
+                        display_names.push(sanitize_terminal(r));
+                    }
+                }
+
+                let mut states: Vec<SCardReaderState> = cnames
+                    .iter()
+                    .map(|cn| SCardReaderState {
+                        sz_reader: cn.as_ptr(),
+                        pv_user_data: std::ptr::null_mut(),
+                        dw_current_state: SCARD_STATE_UNAWARE,
+                        dw_event_state: 0,
+                        cb_atr: 0,
+                        rgb_atr: [0u8; MAX_ATR_SIZE],
+                    })
+                    .collect();
+
+                // Prime baseline states immediately (0ms timeout) so we block on real deltas.
+                let prime_rc = unsafe {
+                    (ctx.lib.get_status_change)(
+                        ctx.handle,
+                        0,
+                        states.as_mut_ptr(),
+                        states.len() as SCardDword,
+                    )
+                };
+                if prime_rc != SCARD_S_SUCCESS && (prime_rc as u32) != SCARD_E_TIMEOUT_U32 {
+                    std::thread::sleep(Duration::from_millis(750));
+                    if let Ok(new_ctx) = PcscContext::open() {
+                        ctx = new_ctx;
+                    }
+                    continue;
+                }
+
+                // Reconcile any card change that happened while rebuilding the reader table
+                // (for example, unplugging the entire USB reader).
+                let current_present = states
+                    .iter()
+                    .skip(1)
+                    .enumerate()
+                    .find(|(_, st)| (st.dw_event_state & SCARD_STATE_PRESENT) != 0)
+                    .map(|(i, _)| display_names[i].clone());
+                emit_card_transition(&mut last_present, current_present, &on_event);
+
+                for st in &mut states {
+                    st.dw_current_state = st.dw_event_state & !SCARD_STATE_CHANGED;
+                }
+
+                // Block in pcscd waiting for card or USB reader events (1s wake interval for stop).
+                while !stop_c.load(Ordering::SeqCst) {
+                    let rc = unsafe {
+                        (ctx.lib.get_status_change)(
+                            ctx.handle,
+                            1000,
+                            states.as_mut_ptr(),
+                            states.len() as SCardDword,
+                        )
+                    };
+                    if (rc as u32) == SCARD_E_TIMEOUT_U32 {
+                        continue;
+                    }
+                    if rc != SCARD_S_SUCCESS {
+                        std::thread::sleep(Duration::from_millis(500));
+                        if let Ok(new_ctx) = PcscContext::open() {
+                            ctx = new_ctx;
+                        }
+                        break;
+                    }
+
+                    let pnp_changed = (states[0].dw_event_state & SCARD_STATE_CHANGED) != 0;
+                    if pnp_changed {
+                        // Reader list changed (plugged/unplugged USB reader): break to rebuild.
+                        break;
+                    }
+
+                    let now_present = states
+                        .iter()
+                        .skip(1)
+                        .enumerate()
+                        .find(|(_, st)| (st.dw_event_state & SCARD_STATE_PRESENT) != 0)
+                        .map(|(i, _)| display_names[i].clone());
+                    emit_card_transition(&mut last_present, now_present, &on_event);
+
+                    for st in &mut states {
+                        st.dw_current_state = st.dw_event_state & !SCARD_STATE_CHANGED;
+                    }
+                }
+            }
+        })?;
+
+    Ok(CardWatcherHandle { stop })
+}
+
+fn emit_card_transition<F>(
+    last_present: &mut Option<String>,
+    now_present: Option<String>,
+    on_event: &F,
+) where
+    F: Fn(CardWatchEvent),
+{
+    match (last_present.as_ref(), now_present.as_ref()) {
+        (None, Some(reader)) => {
+            let r = reader.clone();
+            *last_present = now_present;
+            on_event(CardWatchEvent::Inserted { reader: r });
+        }
+        (Some(prev_reader), None) => {
+            let r = prev_reader.clone();
+            *last_present = None;
+            on_event(CardWatchEvent::Removed { reader: r });
+        }
+        _ => {
+            *last_present = now_present;
+        }
+    }
 }
 
 #[cfg(test)]
