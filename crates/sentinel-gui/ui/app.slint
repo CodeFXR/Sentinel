@@ -388,14 +388,19 @@ export component SentinelApp inherits Window {
                     }
 
                     if root.admin-mode: VerticalLayout {
-                        padding-top: 10px;
+                        vertical-stretch: 0;
+                        alignment: start;
+                        padding-top: 8px;
                         spacing: 6px;
 
                         Rectangle { height: 1px; background: Tokens.border-subtle; }
                         Text {
+                            height: 20px;
                             text: "Admin Tools";
                             font-size: Tokens.font-caption;
                             font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
                             color: Tokens.text-muted;
                         }
 
