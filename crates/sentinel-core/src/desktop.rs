@@ -9,7 +9,7 @@
 //!   readiness and atomic root-verified PKCS#11 symlink wiring.
 //! - GNOME / KDE / Wayland screen lock on CAC removal (`gsettings` with hardened
 //!   `env_clear()` user session env + `gdbus --timeout 3` / `loginctl` session resolution).
-//! - `systemd --user` background ActivClient service (`sentinel-agent.service`) with
+//! - `systemd --user` background agent service (`sentinel-agent.service`) with
 //!   strict binary validation, `UMask=0077`, and `NoNewPrivileges=true`.
 
 use crate::audit::{AuditPhase, AuditSink};
@@ -128,7 +128,7 @@ pub struct OsLogonStatus {
     pub summary: String,
 }
 
-/// Status of the `systemd --user` background ActivClient service (`sentinel-agent.service`).
+/// Status of the `systemd --user` background agent service (`sentinel-agent.service`).
 #[derive(Debug, Clone, Serialize)]
 pub struct BackgroundServiceStatus {
     pub unit_installed: bool,
@@ -1351,7 +1351,7 @@ pub fn install_user_agent_service(
     }
 
     let message = if warnings.is_empty() {
-        "Background ActivClient agent enabled and started (stays active when Sentinel window is closed)."
+        "Sentinel background agent enabled and started (stays active when the window is closed)."
             .to_string()
     } else {
         format!(
@@ -1431,7 +1431,7 @@ pub fn remove_user_agent_service(
     }
 
     let message = if warnings.is_empty() {
-        "Background ActivClient agent disabled and stopped.".to_string()
+        "Sentinel background agent disabled and stopped.".to_string()
     } else {
         format!("Removed user unit with warning: {}", warnings.join(" | "))
     };

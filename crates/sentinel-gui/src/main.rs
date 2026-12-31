@@ -1,6 +1,6 @@
 //! Sentinel Desktop GUI (`sentinel-gui`, packaged separately as `sentinel`).
 //!
-//! Fast-starting native Rust + Slint ActivClient interface and Zero Trust PKCS#11
+//! Fast-starting native Rust + Slint smart card manager and Zero Trust PKCS#11
 //! SSH agent controller built on top of `sentinel-core`.
 //!
 //! Startup and UX invariants:
@@ -11,7 +11,7 @@
 //!   `systemd --user` `sentinel-agent.service` over `control.sock` (or starts an
 //!   in-process Zero Trust agent when running standalone).
 //! - Closing the GUI window leaves an enabled `sentinel-agent.service` running
-//!   uninterrupted in the background (true Windows ActivClient behavior).
+//!   uninterrupted in the background.
 //! - Admin diagnostics (`inspect_pki_bundle`, `inspect_desktop_status`, `run_doctor`)
 //!   load lazily only when the user enables Admin Tools.
 //! - On GNOME/KDE Wayland, Zero Trust CAC PIN challenges use the OS privileged

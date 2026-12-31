@@ -348,6 +348,9 @@ fn sssd_proxy_provider_installed() -> bool {
 }
 
 const PRIOR_AUTHSELECT_STATE_PATH: &str = "/var/lib/sentinel/prior-authselect-profile";
+const GDM_PASSWORD_SUBSTACK_VENDOR: &str = "/usr/lib/pam.d/gdm-password-auth-substack";
+const GDM_PASSWORD_SUBSTACK_OVERRIDE: &str = "/etc/pam.d/gdm-password-auth-substack";
+const SENTINEL_GDM_PAM_MARKER: &str = "# Managed by Sentinel (sentinel host configure)";
 
 fn render_sssd_dropin_merged_with_ifp(
     opts: &HostConfigureOptions,
@@ -472,8 +475,30 @@ fn render_sssd_dropin_merged_with_ifp(
     if let Some(uri) = clean_uri {
         out.push_str(&format!("p11_uri = {uri}\n"));
     }
+    if platform.family == DistroFamily::Rhel
+        && matches!(opts.mode, HostAuthMode::Ad | HostAuthMode::Idm)
+    {
+        // Enable GNOME GDM switchable authentication JSON protocol for AD/IdM domain users
+        // so inserting a CAC auto-selects Smartcard while keeping password fallback.
+        out.push_str("pam_json_services = gdm-switchable-auth\n");
+    }
+    let mut allowed_services: Vec<&str> = Vec::new();
+    if platform.family == DistroFamily::Rhel
+        && opts.mode == HostAuthMode::Local
+        && opts.enforcement == PamEnforcement::Optional
+    {
+        // Allow GDM's default `gdm-password` PAM stack to auto-detect an inserted CAC via
+        // `pam_sss.so try_cert_auth` on GNOME 50/51 without clicking the gear menu.
+        allowed_services.push("+gdm-password");
+    }
     if opts.allow_sddm {
-        out.push_str("pam_p11_allowed_services = +sddm\n");
+        allowed_services.push("+sddm");
+    }
+    if !allowed_services.is_empty() {
+        out.push_str(&format!(
+            "pam_p11_allowed_services = {}\n",
+            allowed_services.join(", ")
+        ));
     }
 
     Ok(out)
@@ -931,6 +956,7 @@ pub fn configure_host_logon(
     )?;
 
     let mut pam_modified = false;
+    let mut gdm_override_written = false;
     let apply_res: Result<()> = (|| {
         write_file_atomic(sssd_dropin_path, dropin_content.as_bytes(), 0o600)?;
 
@@ -938,16 +964,36 @@ pub fn configure_host_logon(
             // 1. Validate SSSD config syntax before touching PAM or restarting sssd.
             run_sssctl_config_check(opts.skip_preflight, &mut warnings)?;
             // 2. Wire host PAM (authselect on RHEL/Rocky/Fedora, pam-auth-update on Ubuntu/Debian).
-            apply_pam_smartcard_profile(platform, opts.enforcement)?;
+            apply_pam_smartcard_profile(platform, opts.mode, opts.enforcement)?;
             pam_modified = true;
-            // 3. Enable + restart SSSD (or warn cleanly in non-systemd containers / --no-restart).
+            // 3. On RHEL/Fedora local-optional workstations with vendor `gdm-password-auth-substack`,
+            //    enable zero-click CAC auto-detection inside GDM's default login/unlock stack
+            //    (with automatic password fallback when no card is inserted).
+            if platform.family == DistroFamily::Rhel {
+                if opts.mode == HostAuthMode::Local && opts.enforcement == PamEnforcement::Optional
+                {
+                    gdm_override_written = apply_gdm_password_autodetect_at(
+                        Path::new(GDM_PASSWORD_SUBSTACK_VENDOR),
+                        Path::new(GDM_PASSWORD_SUBSTACK_OVERRIDE),
+                        &mut warnings,
+                    )?;
+                } else {
+                    let _ = remove_gdm_password_autodetect_at(Path::new(
+                        GDM_PASSWORD_SUBSTACK_OVERRIDE,
+                    ));
+                }
+            }
+            // 4. Enable + restart SSSD (or warn cleanly in non-systemd containers / --no-restart).
             restart_and_verify_sssd(opts.no_restart, true, &mut warnings)?;
         }
         Ok(())
     })();
 
     if let Err(err) = apply_res {
-        // Automatic rollback of PAM (only if touched!) and SSSD drop-in.
+        // Automatic rollback of GDM override, PAM (only if touched!), and SSSD drop-in.
+        if gdm_override_written {
+            let _ = remove_gdm_password_autodetect_at(Path::new(GDM_PASSWORD_SUBSTACK_OVERRIDE));
+        }
         if apply_host_services && pam_modified {
             if platform.family == DistroFamily::Rhel {
                 if let Some(prev_prof) = &prior_authselect {
@@ -1164,7 +1210,10 @@ pub fn rollback_host_logon(
         //    is guaranteed restored before removing SSSD configuration.
         if apply_host_services {
             match platform.family {
-                DistroFamily::Rhel => disable_rhel_pam_smartcard()?,
+                DistroFamily::Rhel => {
+                    remove_gdm_password_autodetect_at(Path::new(GDM_PASSWORD_SUBSTACK_OVERRIDE))?;
+                    disable_rhel_pam_smartcard()?;
+                }
                 DistroFamily::Debian => disable_debian_pam_smartcard()?,
                 DistroFamily::Other => {}
             }
@@ -1929,7 +1978,11 @@ fn disable_rhel_pam_smartcard() -> Result<()> {
         list_authselect_features(&authselect, &active_profile)
     };
 
-    for feat in ["with-smartcard-required", "with-smartcard"] {
+    for feat in [
+        "with-smartcard-required",
+        "with-switchable-auth",
+        "with-smartcard",
+    ] {
         if !supported.is_empty() && !supported.iter().any(|f| f == feat) {
             continue;
         }
@@ -1944,6 +1997,78 @@ fn disable_rhel_pam_smartcard() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Render Sentinel's `/etc/pam.d/gdm-password-auth-substack` override so GDM's default
+/// login/unlock stack probes an inserted smart card first via `pam_sss.so try_cert_auth`
+/// and falls back seamlessly to `password-auth` when no card is present.
+pub fn render_gdm_password_autodetect_substack() -> String {
+    format!(
+        "{SENTINEL_GDM_PAM_MARKER}\n\
+         # Auto-detect smart card in GDM default login/unlock with seamless password fallback.\n\
+         auth     [default=1 ignore=ignore success=ok]                                                 pam_usertype.so isregular\n\
+         auth     [success=done authinfo_unavail=ignore user_unknown=ignore ignore=ignore default=die] pam_sss.so try_cert_auth\n\
+         auth     include                                                                              password-auth\n\
+         auth     required                                                                             pam_deny.so\n\
+         \n\
+         password include                                                                              password-auth\n\
+         password required                                                                             pam_deny.so\n"
+    )
+}
+
+fn apply_gdm_password_autodetect_at(
+    vendor_path: &Path,
+    override_path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<bool> {
+    if !vendor_path.is_file() {
+        return Ok(false);
+    }
+    ensure_not_symlink(override_path)?;
+    match fs::symlink_metadata(override_path) {
+        Ok(m) if m.file_type().is_file() => {
+            let existing = read_regular_file_fd_bounded(override_path, MAX_HOST_CONFIG_BYTES)?;
+            let text = String::from_utf8_lossy(&existing);
+            if !text.starts_with(SENTINEL_GDM_PAM_MARKER) {
+                warnings.push(format!(
+                    "Existing custom {} left untouched (not Sentinel-managed); GDM default smart card auto-detection skipped.",
+                    override_path.display()
+                ));
+                return Ok(false);
+            }
+        }
+        Ok(_) => {
+            return Err(SentinelError::Security(format!(
+                "refusing non-regular PAM file: {}",
+                override_path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(SentinelError::Io(e)),
+    }
+
+    let content = render_gdm_password_autodetect_substack();
+    write_file_atomic(override_path, content.as_bytes(), 0o644)?;
+    Ok(true)
+}
+
+fn remove_gdm_password_autodetect_at(override_path: &Path) -> Result<()> {
+    match fs::symlink_metadata(override_path) {
+        Ok(m) if m.file_type().is_file() => {
+            let existing = read_regular_file_fd_bounded(override_path, MAX_HOST_CONFIG_BYTES)?;
+            if String::from_utf8_lossy(&existing).starts_with(SENTINEL_GDM_PAM_MARKER) {
+                let _ = remove_file_pinned(override_path)?;
+            }
+            Ok(())
+        }
+        Ok(m) if m.file_type().is_symlink() => Err(SentinelError::Security(format!(
+            "refusing to traverse symbolic link: {}",
+            override_path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(SentinelError::Io(e)),
+    }
 }
 
 /// Build the `authselect select sssd <features...>` feature list when migrating from a
@@ -1993,7 +2118,11 @@ fn list_authselect_features(authselect: &Path, profile: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn apply_pam_smartcard_profile(platform: &PlatformInfo, enforcement: PamEnforcement) -> Result<()> {
+fn apply_pam_smartcard_profile(
+    platform: &PlatformInfo,
+    mode: HostAuthMode,
+    enforcement: PamEnforcement,
+) -> Result<()> {
     match platform.family {
         DistroFamily::Rhel => {
             let authselect = resolve_system_binary(&["/usr/bin/authselect"])?;
@@ -2009,6 +2138,10 @@ fn apply_pam_smartcard_profile(platform: &PlatformInfo, enforcement: PamEnforcem
                 })
                 .unwrap_or(false);
 
+            let supported_sssd = list_authselect_features(&authselect, "sssd");
+            let want_switchable = matches!(mode, HostAuthMode::Ad | HostAuthMode::Idm)
+                && supported_sssd.iter().any(|f| f == "with-switchable-auth");
+
             if !supports_smartcard {
                 // Persist the original non-SSSD profile (e.g. Fedora Workstation `local`) so
                 // `sentinel host rollback` can restore it cleanly without stranding `sssd`.
@@ -2022,9 +2155,14 @@ fn apply_pam_smartcard_profile(platform: &PlatformInfo, enforcement: PamEnforcem
                         );
                     }
                 }
-                let supported = list_authselect_features(&authselect, "sssd");
-                let merged_features =
-                    merge_authselect_sssd_features(current.as_deref(), &supported, enforcement);
+                let mut merged_features = merge_authselect_sssd_features(
+                    current.as_deref(),
+                    &supported_sssd,
+                    enforcement,
+                );
+                if want_switchable && !merged_features.iter().any(|f| f == "with-switchable-auth") {
+                    merged_features.push("with-switchable-auth".to_string());
+                }
                 let mut cmd = sanitized_system_command(&authselect);
                 cmd.args(["select", "sssd"]);
                 for feat in &merged_features {
@@ -2061,6 +2199,17 @@ fn apply_pam_smartcard_profile(platform: &PlatformInfo, enforcement: PamEnforcem
                         "authselect {req_action} with-smartcard-required failed: {}",
                         sanitize_terminal(String::from_utf8_lossy(&out2.stderr).trim())
                     )));
+                }
+                if want_switchable {
+                    let out3 = sanitized_system_command(&authselect)
+                        .args(["enable-feature", "with-switchable-auth"])
+                        .output()?;
+                    if !out3.status.success() {
+                        return Err(SentinelError::Security(format!(
+                            "authselect enable-feature with-switchable-auth failed: {}",
+                            sanitize_terminal(String::from_utf8_lossy(&out3.stderr).trim())
+                        )));
+                    }
                 }
             }
             Ok(())
@@ -2439,5 +2588,51 @@ mod tests {
                 "with-smartcard-required",
             ]
         );
+    }
+
+    #[test]
+    fn gdm_password_autodetect_override_renders_and_rolls_back_cleanly() {
+        let fedora = parse_platform(
+            "ID=fedora\nVERSION_ID=\"45\"\nPRETTY_NAME=\"Fedora Linux 45\"\n",
+            false,
+        );
+        let mut local_opts = sample_local_opts();
+        let cfg_local = render_sssd_dropin(&local_opts, &fedora).unwrap();
+        assert!(cfg_local.contains("pam_p11_allowed_services = +gdm-password\n"));
+        assert!(!cfg_local.contains("pam_json_services"));
+
+        local_opts.allow_sddm = true;
+        let cfg_both = render_sssd_dropin(&local_opts, &fedora).unwrap();
+        assert!(cfg_both.contains("pam_p11_allowed_services = +gdm-password, +sddm\n"));
+
+        let mut ad_opts = sample_local_opts();
+        ad_opts.mode = HostAuthMode::Ad;
+        ad_opts.domain = Some("corp.example.mil".to_string());
+        let cfg_ad = render_sssd_dropin(&ad_opts, &fedora).unwrap();
+        assert!(cfg_ad.contains("pam_json_services = gdm-switchable-auth\n"));
+
+        let tmp = PrivateTempDir::new("sentinel-gdm-pam-test").unwrap();
+        let vendor = tmp.path().join("vendor-gdm-password-auth-substack");
+        let over = tmp.path().join("etc-gdm-password-auth-substack");
+        fs::write(&vendor, b"auth include password-auth\n").unwrap();
+
+        let mut warns = Vec::new();
+        assert!(apply_gdm_password_autodetect_at(&vendor, &over, &mut warns).unwrap());
+        assert!(warns.is_empty());
+        let body = fs::read_to_string(&over).unwrap();
+        assert!(body.starts_with(SENTINEL_GDM_PAM_MARKER));
+        assert!(body.contains("pam_sss.so try_cert_auth"));
+        assert!(body.contains("include"));
+        assert!(body.contains("password-auth"));
+
+        remove_gdm_password_autodetect_at(&over).unwrap();
+        assert!(!over.exists());
+
+        // Never overwrite or remove a custom administrator-authored PAM override.
+        fs::write(&over, b"# Custom admin PAM\nauth include password-auth\n").unwrap();
+        assert!(!apply_gdm_password_autodetect_at(&vendor, &over, &mut warns).unwrap());
+        assert_eq!(warns.len(), 1);
+        remove_gdm_password_autodetect_at(&over).unwrap();
+        assert!(over.exists());
     }
 }
