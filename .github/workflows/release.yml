@@ -10,10 +10,11 @@ permissions: {}
 env:
   RUST_VERSION: "1.101.0"
   RUST_TARBALL_SHA256: "1ca5a637c974ee38f38baf6d2bc697d87dc9c221579982d00b44a179f67a8858"
+  COSIGN_VERSION: "v2.4.1"
 
 jobs:
   verify:
-    name: Verify Tag, Lockfiles, Tests, and Boundaries
+    name: Verify Tag, Advisories, Lockfiles, Tests, and Boundaries
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -39,6 +40,16 @@ jobs:
             echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml (${WS_VER}) / sentinel-gui (${GUI_VER})"
             exit 1
           fi
+
+      - name: Check root workspace Cargo.lock advisories and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check --config deny.toml advisories sources
+
+      - name: Check sentinel-gui Cargo.lock advisories and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check --manifest-path crates/sentinel-gui/Cargo.toml --config deny.toml advisories sources
 
       - name: Install shellcheck
         run: |
@@ -69,6 +80,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      el9_manifest_digest: ${{ steps.build.outputs.el9_manifest_digest }}
     container:
       image: quay.io/rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
     steps:
@@ -78,7 +91,8 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Build RPMs with checksum-verified Rust, install-smoke test, and emit SBOM
+      - name: Build ALL 3 RPMs with checksum-verified Rust, install-smoke test, and emit SBOM
+        id: build
         shell: bash
         run: |
           dnf install -y -q rpm-build gcc tar xz gzip openssl ca-certificates curl-minimal >/dev/null
@@ -124,21 +138,26 @@ jobs:
           cp /tmp/rpmbuild/RPMS/x86_64/sentinel-core-*.rpm dist/
           cp /tmp/rpmbuild/RPMS/x86_64/sentinel-[0-9]*.rpm dist/
 
-          # Normalize '~' -> '.' in RPM filenames so GitHub Releases asset names match SHA256SUMS.
           for f in dist/*~*.rpm; do
             [ -e "${f}" ] || continue
             mv "${f}" "${f//\~/.}"
           done
 
-          # Generate dependency SBOMs from locked Cargo metadata.
           cargo metadata --locked --format-version 1 > "dist/sentinel-core-${SEMVER}-sbom.cargo-metadata.json"
           (cd crates/sentinel-gui && cargo metadata --locked --format-version 1) > "dist/sentinel-gui-${SEMVER}-sbom.cargo-metadata.json"
 
-          # Clean-container RPM install smoke test (headless core + PKI).
+          # Clean-container install smoke test for ALL 3 RPM packages (core + PKI + GUI).
           dnf install -y --setopt=install_weak_deps=False \
             dist/sentinel-dod-pki-*.rpm \
-            dist/sentinel-core-*.rpm >/dev/null
+            dist/sentinel-core-*.rpm \
+            dist/sentinel-[0-9]*.rpm >/dev/null
+          test -x /usr/bin/sentinel-gui
           ./scripts/vm_smoke_test.sh /usr/bin/sentinel /usr/share/sentinel/pki
+
+          # Pin artifact handoff digest build-rpms -> package-debs-and-verify.
+          (cd dist && sha256sum sentinel sentinel-gui sentinel-*.rpm sentinel-*-sbom.cargo-metadata.json > EL9_HANDOFF.sha256)
+          EL9_DIGEST="$(sha256sum dist/EL9_HANDOFF.sha256 | awk '{print $1}')"
+          echo "el9_manifest_digest=${EL9_DIGEST}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload RPMs, SBOMs, and portable binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -147,7 +166,7 @@ jobs:
           path: dist/
 
   package-debs-and-verify:
-    name: Build DEBs, Clean-Container Install Smoke, and Seal SHA256SUMS (Ubuntu 24.04)
+    name: Build DEBs, Clean-Container Install Smoke (Core + GUI), and Seal SHA256SUMS (Ubuntu 24.04)
     needs: [verify, build-rpms]
     runs-on: ubuntu-latest
     permissions:
@@ -169,23 +188,34 @@ jobs:
           name: release-el9-artifacts
           path: dist
 
-      - name: Build DEBs, verify clean apt install, and generate SHA256SUMS
+      - name: Verify build-rpms handoff digest, build DEBs, test clean apt install, and seal SHA256SUMS
         id: seal
+        env:
+          EXPECTED_EL9_DIGEST: ${{ needs.build-rpms.outputs.el9_manifest_digest }}
         shell: bash
         run: |
+          ACTUAL_EL9_DIGEST="$(sha256sum dist/EL9_HANDOFF.sha256 | awk '{print $1}')"
+          if [ -z "${EXPECTED_EL9_DIGEST}" ] || [ "${ACTUAL_EL9_DIGEST}" != "${EXPECTED_EL9_DIGEST}" ]; then
+            echo "ERROR: EL9 handoff digest mismatch (expected ${EXPECTED_EL9_DIGEST}, got ${ACTUAL_EL9_DIGEST})"
+            exit 1
+          fi
+          (cd dist && sha256sum -c EL9_HANDOFF.sha256)
+          rm -f dist/EL9_HANDOFF.sha256
+
           SEMVER="${GITHUB_REF_NAME#v}"
           chmod 0755 dist/sentinel dist/sentinel-gui
 
           bash scripts/build_deb_packages.sh "$PWD" dist/sentinel dist/sentinel-gui dist "${SEMVER}"
 
-          # Clean-container DEB install smoke test on Ubuntu 24.04 LTS.
+          # Clean-container install smoke test for ALL 3 DEB packages (core + PKI + GUI).
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ./dist/sentinel-dod-pki_*.deb \
-            ./dist/sentinel-core_*.deb >/dev/null
+            ./dist/sentinel-core_*.deb \
+            ./dist/sentinel_*.deb >/dev/null
+          test -x /usr/bin/sentinel-gui
           ./scripts/vm_smoke_test.sh /usr/bin/sentinel /usr/share/sentinel/pki
 
-          # Portable tarballs, then remove raw binaries before sealing SHA256SUMS.
           tar -C dist -czf "dist/sentinel-core-${SEMVER}-linux-amd64.tar.gz" sentinel
           tar -C dist -czf "dist/sentinel-gui-${SEMVER}-linux-amd64.tar.gz" sentinel-gui
           rm -f dist/sentinel dist/sentinel-gui
@@ -195,7 +225,6 @@ jobs:
 
           SUMS_DIGEST="$(sha256sum dist/SHA256SUMS | awk '{print $1}')"
           echo "sha256sums_digest=${SUMS_DIGEST}" >> "${GITHUB_OUTPUT}"
-          echo "Sealed SHA256SUMS digest: ${SUMS_DIGEST}"
 
       - name: Upload sealed release bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -203,17 +232,19 @@ jobs:
           name: release-sealed-bundle
           path: dist/
 
-  sign-and-publish:
-    name: Sign, Attest Provenance, and Publish GitHub Release
+  sign-and-attest:
+    name: Sign SHA256SUMS and Attest Provenance (No Repo Write)
     needs: [verify, build-rpms, package-debs-and-verify]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
+    outputs:
+      bundle_digest: ${{ steps.sign.outputs.bundle_digest }}
     steps:
-      # Security boundary (AxL P0 #12): this privileged OIDC/release job NEVER checks out
-      # untrusted scripts and NEVER executes any downloaded release binary.
+      # Strict privilege separation: holds id-token:write + attestations:write ONLY (no contents:write),
+      # checks out zero repo files, and executes zero downloaded release binaries.
       - name: Download sealed release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -231,23 +262,62 @@ jobs:
           fi
           (cd dist && sha256sum -c SHA256SUMS)
 
-      - name: Install Cosign (SHA-pinned)
+      - name: Install Cosign (SHA + version pinned)
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
 
       - name: Sign SHA256SUMS with keyless Cosign OIDC
+        id: sign
         run: |
           cosign sign-blob --yes \
             --bundle dist/SHA256SUMS.sigstore.json \
             dist/SHA256SUMS
+          BUNDLE_DIGEST="$(sha256sum dist/SHA256SUMS.sigstore.json | awk '{print $1}')"
+          echo "bundle_digest=${BUNDLE_DIGEST}" >> "${GITHUB_OUTPUT}"
 
-      - name: Generate GitHub Build Provenance Attestation
+      - name: Generate GitHub Build Provenance Attestation (Packages, Tarballs, SBOMs, SHA256SUMS)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/*.rpm
             dist/*.deb
             dist/*.tar.gz
+            dist/*.cargo-metadata.json
             dist/SHA256SUMS
+
+      - name: Upload signed release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-signed-bundle
+          path: dist/
+
+  publish:
+    name: Publish GitHub Release (No OIDC Signing Token)
+    needs: [package-debs-and-verify, sign-and-attest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Holds contents:write ONLY (no id-token:write, no attestations:write); executes zero downloaded binaries.
+      - name: Download signed release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-signed-bundle
+          path: dist
+
+      - name: Verify SHA256SUMS and Sigstore bundle digests before publishing
+        env:
+          EXPECTED_SUMS: ${{ needs.package-debs-and-verify.outputs.sha256sums_digest }}
+          EXPECTED_BUNDLE: ${{ needs.sign-and-attest.outputs.bundle_digest }}
+        run: |
+          ACTUAL_SUMS="$(sha256sum dist/SHA256SUMS | awk '{print $1}')"
+          ACTUAL_BUNDLE="$(sha256sum dist/SHA256SUMS.sigstore.json | awk '{print $1}')"
+          if [ "${ACTUAL_SUMS}" != "${EXPECTED_SUMS}" ] || [ "${ACTUAL_BUNDLE}" != "${EXPECTED_BUNDLE}" ]; then
+            echo "ERROR: signed release artifact digest mismatch"
+            exit 1
+          fi
+          (cd dist && sha256sum -c SHA256SUMS)
 
       - name: Publish GitHub Release
         env:

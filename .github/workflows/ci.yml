@@ -64,6 +64,27 @@ jobs:
           name: sentinel-ubuntu-amd64
           path: target/release/sentinel
 
+  security-advisories:
+    name: Cargo Deny Advisories and Sources (Core + GUI)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check root workspace Cargo.lock advisories and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check --config deny.toml advisories sources
+
+      - name: Check sentinel-gui Cargo.lock advisories and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check --manifest-path crates/sentinel-gui/Cargo.toml --config deny.toml advisories sources
+
   verify-gui:
     name: Desktop GUI Lint and Release Build
     runs-on: ubuntu-latest
@@ -101,7 +122,7 @@ jobs:
           path: crates/sentinel-gui/target/release/sentinel-gui
 
   ubuntu-deb-install-smoke:
-    name: Clean-Container DEB Install and Smoke (Ubuntu 24.04 LTS)
+    name: Clean-Container DEB Install (Core + GUI) and Smoke (Ubuntu 24.04 LTS)
     needs: [verify, verify-gui]
     runs-on: ubuntu-latest
     permissions:
@@ -126,7 +147,7 @@ jobs:
           name: sentinel-gui-ubuntu-amd64
           path: /tmp/sentinel-gui-bin
 
-      - name: Build DEBs, install in clean Ubuntu 24.04 via apt, and run smoke test
+      - name: Build DEBs, install ALL 3 packages in clean Ubuntu 24.04 via apt, and verify
         shell: bash
         run: |
           chmod 0755 /tmp/sentinel-bin/sentinel /tmp/sentinel-gui-bin/sentinel-gui
@@ -135,13 +156,18 @@ jobs:
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             /tmp/debs/sentinel-dod-pki_*.deb \
-            /tmp/debs/sentinel-core_*.deb >/dev/null
-          dpkg-deb --info /tmp/debs/sentinel_*.deb
+            /tmp/debs/sentinel-core_*.deb \
+            /tmp/debs/sentinel_*.deb >/dev/null
+          test -x /usr/bin/sentinel
+          test -x /usr/bin/sentinel-gui
+          test -f /usr/share/applications/sentinel-gui.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/sentinel-gui.png
+          ldd /usr/bin/sentinel-gui
           /usr/bin/sentinel --version
           ./scripts/vm_smoke_test.sh /usr/bin/sentinel /usr/share/sentinel/pki
 
   rocky9-rpm-install-smoke:
-    name: Clean-Container RPM Build, Install, and Smoke (Rocky Linux 9)
+    name: Clean-Container RPM Build, Install (Core + GUI), and Smoke (Rocky Linux 9)
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -154,7 +180,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install checksum-verified Rust, build RPMs, install via dnf, and run smoke test
+      - name: Install checksum-verified Rust, build ALL 3 RPMs, install via dnf, and verify
         shell: bash
         run: |
           dnf install -y -q rpm-build gcc tar xz gzip openssl ca-certificates curl-minimal >/dev/null
@@ -178,19 +204,28 @@ jobs:
           cp -a Cargo.toml Cargo.lock crates assets packaging LICENSE README.md "/tmp/stage/sentinel-${PKG_VER}/"
           rm -rf "/tmp/stage/sentinel-${PKG_VER}/crates/sentinel-gui/target"
           tar -C /tmp/stage -czf "/tmp/rpmbuild/SOURCES/sentinel-core-${PKG_VER}.tar.gz" "sentinel-${PKG_VER}"
+          cp "/tmp/rpmbuild/SOURCES/sentinel-core-${PKG_VER}.tar.gz" "/tmp/rpmbuild/SOURCES/sentinel-${PKG_VER}.tar.gz"
 
           mkdir -p "/tmp/stage/sentinel-dod-pki-${PKI_VER}"
           cp -a pki LICENSE "/tmp/stage/sentinel-dod-pki-${PKI_VER}/"
           tar -C /tmp/stage -czf "/tmp/rpmbuild/SOURCES/sentinel-dod-pki-${PKI_VER}.tar.gz" "sentinel-dod-pki-${PKI_VER}"
 
           sed "s/^Version:.*/Version:        ${PKG_VER}/" packaging/rpm/sentinel-core.spec > /tmp/rpmbuild/SPECS/sentinel-core.spec
+          sed "s/^Version:.*/Version:        ${PKG_VER}/" packaging/rpm/sentinel.spec > /tmp/rpmbuild/SPECS/sentinel.spec
           sed "s/^Version:.*/Version:        ${PKI_VER}/" packaging/rpm/sentinel-dod-pki.spec > /tmp/rpmbuild/SPECS/sentinel-dod-pki.spec
 
           rpmbuild --nodeps --define '_topdir /tmp/rpmbuild' -bb /tmp/rpmbuild/SPECS/sentinel-dod-pki.spec
           rpmbuild --nodeps --define '_topdir /tmp/rpmbuild' -bb /tmp/rpmbuild/SPECS/sentinel-core.spec
+          rpmbuild --nodeps --define '_topdir /tmp/rpmbuild' -bb /tmp/rpmbuild/SPECS/sentinel.spec
 
           dnf install -y --setopt=install_weak_deps=False \
             /tmp/rpmbuild/RPMS/noarch/sentinel-dod-pki-*.rpm \
-            /tmp/rpmbuild/RPMS/x86_64/sentinel-core-*.rpm >/dev/null
+            /tmp/rpmbuild/RPMS/x86_64/sentinel-core-*.rpm \
+            /tmp/rpmbuild/RPMS/x86_64/sentinel-[0-9]*.rpm >/dev/null
+          test -x /usr/bin/sentinel
+          test -x /usr/bin/sentinel-gui
+          test -f /usr/share/applications/sentinel-gui.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/sentinel-gui.png
+          ldd /usr/bin/sentinel-gui
           /usr/bin/sentinel --version
           ./scripts/vm_smoke_test.sh /usr/bin/sentinel /usr/share/sentinel/pki

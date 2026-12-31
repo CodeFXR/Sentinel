@@ -14,11 +14,11 @@ BuildRequires:  rust >= 1.85
 Requires:       sentinel-core = %{version}-%{release}
 Requires:       sentinel-dod-pki
 Requires:       glibc
-Recommends:     libxkbcommon
-Recommends:     fontconfig
+Requires:       libxkbcommon
+Requires:       fontconfig
+Requires:       libwayland-client
+Requires:       libX11
 Recommends:     mesa-libEGL
-Recommends:     libwayland-client
-Recommends:     libX11
 Recommends:     pinentry-gnome3
 Recommends:     nss-tools
 

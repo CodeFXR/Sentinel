@@ -44,7 +44,7 @@ Download packages, `SHA256SUMS`, and `SHA256SUMS.sigstore.json` from [GitHub Rel
 Local RPM and DEB packages are not yet GPG-signed by a distribution repository. Always verify `SHA256SUMS` against the pinned GitHub Actions Cosign identity and check file hashes before running `dnf` or `apt` as root:
 
 ```bash
-TAG="v0.1.0-rc.1"
+TAG="<release-tag>" # e.g. v0.1.0-rc.2
 
 cosign verify-blob \
   --bundle SHA256SUMS.sigstore.json \
@@ -84,14 +84,14 @@ Install the DoD trust anchors, check your card, configure local smart card login
 
 ```bash
 sudo sentinel trust install --sssd-ca-db
-sentinel card info --show-ids
+sentinel card info
 sudo sentinel host configure --mode local --user "$USER" --edipi <10-digit-EDIPI>
 sentinel desktop autostart-enable --pin-timeout 0
 sentinel ssh init-client --host <server-ip> --user <admin> --remote-sudo --sentinel-agent
 sentinel-gui
 ```
 
-Routing a host with `--remote-sudo` adds `ForwardAgent yes` scoped to that specific host entry in `~/.ssh/config.d/`. Only route servers you trust and keep the agent timer at `0` so a compromised remote host cannot silently reuse a cached PIN.
+Run `sentinel card info --show-ids` if you need to display your unmasked 10-digit EDIPI for the `--edipi` argument. Routing a host with `--remote-sudo` adds `ForwardAgent yes` scoped to that specific host entry in `~/.ssh/config.d/`. Only route servers you trust and keep the agent timer at `0` so a compromised remote host cannot silently reuse a cached PIN.
 
 ### Headless server
 
@@ -113,9 +113,9 @@ Open **Sentinel** from your application menu or run `sentinel-gui` to inspect yo
 <a id="limitations-and-rollback"></a>
 ## Limitations and rollback
 
-- Per-action CAC PIN prompts apply when connections are routed through Sentinel's SSH agent at timeout `0` and remote `sudo` keeps `timestamp_timeout=0`. If you raise the agent timer above `0`, PIN caching is strictly keyed to OpenSSH `session-bind@openssh.com` verified hostkeys; unbound connections always prompt.
+- Per-action CAC PIN prompts apply when connections are routed through Sentinel's SSH agent at timeout `0` and remote `sudo` keeps `timestamp_timeout=0`. The agent uses a single global timeout setting; when that timeout is raised above `0`, cached PINs are isolated per verified OpenSSH `session-bind@openssh.com` hostkey and forwarding state, while unbound callers always prompt.
 - Zero-click GDM smart card auto-detection applies to RHEL and Fedora local optional configurations. AD and IdM hosts use GDM switchable authentication where supported by the desktop shell.
-- Lock-on-removal is opt-in and targets GNOME and KDE desktop sessions.
+- Lock-on-removal is opt-in and verified on GNOME desktop sessions (`gsettings` + `loginctl lock-session`).
 - Browser NSS setup applies to native Firefox and Chromium-family profiles. Snap and Flatpak Firefox sandboxes cannot load host PKCS#11 modules directly.
 - See [SECURITY.md](SECURITY.md) for the threat model, same-UID local adversary limits, and vulnerability reporting process.
 

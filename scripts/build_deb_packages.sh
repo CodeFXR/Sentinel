@@ -109,8 +109,8 @@ Version: ${PKG_VER}-1
 Architecture: amd64
 Maintainer: CodeFXR <support@codefxr.com>
 Installed-Size: ${GUI_SIZE}
-Depends: sentinel-core (= ${PKG_VER}-1), sentinel-dod-pki, libc6 (>= 2.34)
-Recommends: libxkbcommon0, libfontconfig1, libwayland-client0 | libx11-6, libegl1 | libgl1, pinentry-gnome3 | pinentry-qt, libnss3-tools
+Depends: sentinel-core (= ${PKG_VER}-1), sentinel-dod-pki, libc6 (>= 2.34), libxkbcommon0, libfontconfig1, libwayland-client0 | libx11-6
+Recommends: libegl1 | libgl1, pinentry-gnome3 | pinentry-qt, libnss3-tools
 Section: utils
 Priority: optional
 Homepage: https://github.com/CodeFXR/Sentinel

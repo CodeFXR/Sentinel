@@ -17,9 +17,11 @@ Requires:       openssl
 Recommends:     sentinel-dod-pki
 Recommends:     pcsc-lite
 Recommends:     pcsc-lite-libs
+Recommends:     pcsc-lite-ccid
 Recommends:     opensc
 Recommends:     p11-kit
 Recommends:     sssd
+Recommends:     sssd-tools
 Recommends:     ca-certificates
 
 %description
