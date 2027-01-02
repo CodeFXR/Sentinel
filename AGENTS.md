@@ -22,7 +22,7 @@ These rules govern all code, packaging, tests, and documentation in this reposit
 
 ## 3. Code Quality and Hygiene
 
-- **License:** AGPL-3.0-only across all crates and packages.
+- **License:** Apache-2.0 across all crates and packages (`NOTICE` carries required Slint Royalty-free 2.0 attribution for `sentinel-gui`).
 - **Zero emojis and zero em/en dashes** in code, comments, commit messages, and documentation (enforced by `scripts/check_boundaries.sh`).
 - **No Obsidian wikilinks** inside git-tracked repository files (`[[...]]` belongs only in git-excluded vault notes).
 - **Mandatory verification before committing:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `shellcheck scripts/*.sh`, and `./scripts/check_boundaries.sh target/release/sentinel`.

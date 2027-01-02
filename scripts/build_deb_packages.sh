@@ -41,6 +41,7 @@ install -m 0644 "${REPO_ROOT}/pki/dod/manifest.json" "${PKI_ROOT}/usr/share/sent
 install -m 0644 "${REPO_ROOT}/pki/dod/roots/"*.crt "${PKI_ROOT}/usr/share/sentinel/pki/dod/roots/"
 install -m 0644 "${REPO_ROOT}/pki/dod/intermediates/"*.crt "${PKI_ROOT}/usr/share/sentinel/pki/dod/intermediates/"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${PKI_ROOT}/usr/share/doc/sentinel-dod-pki/copyright"
+install -m 0644 "${REPO_ROOT}/NOTICE" "${PKI_ROOT}/usr/share/doc/sentinel-dod-pki/NOTICE"
 PKI_SIZE="$(du -sk "${PKI_ROOT}/usr" | awk '{print $1}')"
 cat > "${PKI_ROOT}/DEBIAN/control" <<EOF
 Package: sentinel-dod-pki
@@ -68,6 +69,7 @@ install -m 0755 "${SENTINEL_BIN}" "${CORE_ROOT}/usr/bin/sentinel"
 chmod 0750 "${CORE_ROOT}/var/log/sentinel"
 chmod 0755 "${CORE_ROOT}/etc/sentinel"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${CORE_ROOT}/usr/share/doc/sentinel-core/copyright"
+install -m 0644 "${REPO_ROOT}/NOTICE" "${CORE_ROOT}/usr/share/doc/sentinel-core/NOTICE"
 install -m 0644 "${REPO_ROOT}/README.md" "${CORE_ROOT}/usr/share/doc/sentinel-core/README.md"
 CORE_SIZE="$(du -sk "${CORE_ROOT}/usr" | awk '{print $1}')"
 cat > "${CORE_ROOT}/DEBIAN/control" <<EOF
@@ -101,6 +103,7 @@ for sz in 48 64 96 128 256; do
         "${GUI_ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps/sentinel-gui.png"
 done
 install -m 0644 "${REPO_ROOT}/LICENSE" "${GUI_ROOT}/usr/share/doc/sentinel/copyright"
+install -m 0644 "${REPO_ROOT}/NOTICE" "${GUI_ROOT}/usr/share/doc/sentinel/NOTICE"
 install -m 0644 "${REPO_ROOT}/README.md" "${GUI_ROOT}/usr/share/doc/sentinel/README.md"
 GUI_SIZE="$(du -sk "${GUI_ROOT}/usr" | awk '{print $1}')"
 cat > "${GUI_ROOT}/DEBIAN/control" <<EOF

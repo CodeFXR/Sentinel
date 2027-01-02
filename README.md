@@ -7,7 +7,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/Rust-1.85%2B-00ADD8?style=flat-square" alt="Rust 1.85+" />
-    <img src="https://img.shields.io/badge/License-AGPL--3.0-00ADD8?style=flat-square" alt="AGPL-3.0 License" />
+    <img src="https://img.shields.io/badge/License-Apache--2.0-00ADD8?style=flat-square" alt="Apache-2.0 License" />
     <img src="https://img.shields.io/badge/Pre--Release-v0.1.0--rc.1-00ADD8?style=flat-square" alt="v0.1.0-rc.1" />
   </p>
 
@@ -132,6 +132,8 @@ sentinel desktop remove-browsers
 
 > **Disclaimer:** Unofficial open-source software. Not affiliated with, sponsored by, or endorsed by the U.S. Department of Defense (DoD) or the Defense Information Systems Agency (DISA).
 
-Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
+Licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) for trademark and Slint Royalty-free 2.0 desktop UI attribution).
+
+Desktop UI built with [Slint](https://slint.dev/).
 
 <p align="center">&copy; 2026 CodeFXR. All rights reserved.</p>

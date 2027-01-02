@@ -2135,7 +2135,7 @@ fn redact_card_info(info: &mut CardInfoReport) {
 
 fn print_help() {
     println!(
-        "Sentinel {VERSION} (AGPL-3.0) - DoD CAC/PIV Enterprise Tooling for Linux\n\
+        "Sentinel {VERSION} (Apache-2.0) - DoD CAC/PIV Enterprise Tooling for Linux\n\
          \n\
          USAGE:\n\
            sentinel <COMMAND> [SUBCOMMAND] [OPTIONS]\n\

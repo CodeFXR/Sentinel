@@ -4,7 +4,7 @@ Name:           sentinel-core
 Version:        0.1.0~rc.1
 Release:        1%{?dist}
 Summary:        Headless DoD CAC/PIV authentication, trust, and diagnostics engine for Linux
-License:        AGPL-3.0-only
+License:        Apache-2.0
 URL:            https://github.com/CodeFXR/Sentinel
 Source0:        %{name}-%{version}.tar.gz
 
@@ -49,7 +49,7 @@ install -d -m 0750 %{buildroot}%{_localstatedir}/log/sentinel
 install -d -m 0755 %{buildroot}%{_sysconfdir}/sentinel
 
 %files
-%license LICENSE
+%license LICENSE NOTICE
 %doc README.md
 %{_bindir}/sentinel
 %dir %attr(0750, root, root) %{_localstatedir}/log/sentinel

@@ -1,0 +1,26 @@
+Sentinel
+Copyright 2026 CodeFXR
+
+This product includes software developed by CodeFXR (https://github.com/CodeFXR/Sentinel).
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at:
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Trademark Notice:
+"Sentinel" and "CodeFXR" names and logos are trademarks of CodeFXR.
+As stated in Section 6 of the Apache License, Version 2.0, this license does not
+grant permission to use the trade names, trademarks, service marks, or product
+names of the Licensor, except as required for reasonable and customary use in
+describing the origin of the Work and reproducing the content of this NOTICE file.
+
+Third-Party UI Toolkit Attribution (sentinel-gui):
+The optional desktop workstation application (sentinel-gui) uses the Slint UI
+toolkit (https://slint.dev/) under the Slint Royalty-free Desktop, Mobile, and
+Web Applications License, Version 2.0 (LicenseRef-Slint-Royalty-free-2.0).
+The required AboutSlint attribution widget is displayed in the application's
+About dialog. Downstream redistributors of sentinel-gui under non-GPL terms must
+retain this attribution or obtain a commercial Slint license from SixtyFPS GmbH.
+The headless sentinel-core library and sentinel CLI have zero Slint dependencies.

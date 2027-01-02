@@ -4,12 +4,12 @@ Name:           sentinel
 Version:        0.1.0~rc.1
 Release:        1%{?dist}
 Summary:        Native desktop DoD CAC and smart card manager for Linux workstations
-License:        AGPL-3.0-only
+License:        Apache-2.0
 URL:            https://github.com/CodeFXR/Sentinel
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  cargo
-BuildRequires:  rust >= 1.85
+BuildRequires:  rust >= 1.87
 
 Requires:       sentinel-core = %{version}-%{release}
 Requires:       sentinel-dod-pki
@@ -50,7 +50,7 @@ for sz in 48 64 96 128 256; do
 done
 
 %files
-%license LICENSE
+%license LICENSE NOTICE
 %doc README.md
 %{_bindir}/sentinel-gui
 %{_datadir}/applications/sentinel-gui.desktop

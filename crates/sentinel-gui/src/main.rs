@@ -102,6 +102,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let control_path = default_control_socket_path();
     let has_sys_pinentry = find_system_pinentry_binary().is_some();
 
+    ui.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     ui.set_agent_socket(SharedString::from(socket_path.to_string_lossy().as_ref()));
     ui.set_agent_pin_timeout(0);
     ui.set_system_prompter_active(has_sys_pinentry);

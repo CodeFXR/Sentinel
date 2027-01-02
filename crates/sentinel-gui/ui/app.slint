@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, AboutSlint, Palette } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import {
     StatusPill,
@@ -191,6 +191,8 @@ export component SentinelApp inherits Window {
     // Admin tabs: 3=Server Routing, 4=Workstation, 5=Diagnostics & PKI
     in-out property <int> active-tab: 0;
     in-out property <bool> admin-mode: false;
+    in-out property <bool> about-open: false;
+    in-out property <string> app-version: "0.1.0-rc.1";
 
     // Top-level transient banner
     in-out property <string> banner-text: "";
@@ -325,6 +327,11 @@ export component SentinelApp inherits Window {
                             selected: root.admin-mode;
                             clicked => { root.toggle-admin-mode(); }
                         }
+                        SegmentButton {
+                            label: "About";
+                            selected: root.about-open;
+                            clicked => { root.about-open = true; }
+                        }
                     }
                 }
 
@@ -442,12 +449,17 @@ export component SentinelApp inherits Window {
 
                     Rectangle { vertical-stretch: 1; }
 
-                    // Subtle Admin Mode Toggle
+                    // Subtle Admin Mode Toggle + About (Slint Royalty-free 2.0 attribution)
                     NavItem {
                         label: root.admin-mode ? "Hide Admin Tools" : "Admin Tools";
                         badge: root.admin-mode ? "ON" : "";
                         selected: root.admin-mode;
                         clicked => { root.toggle-admin-mode(); }
+                    }
+                    NavItem {
+                        label: "About Sentinel";
+                        selected: root.about-open;
+                        clicked => { root.about-open = true; }
                     }
                 }
             }
@@ -1339,6 +1351,94 @@ export component SentinelApp inherits Window {
                             root.confirm-pin-input = "";
                             root.confirm-pin-dots = 0;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // ====================================================================
+    // ABOUT MODAL (Apache-2.0 license + required Slint Royalty-free 2.0 attribution)
+    // ====================================================================
+    if root.about-open: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Tokens.bg-scrim;
+
+        TouchArea {
+            clicked => { root.about-open = false; }
+        }
+
+        PanelCard {
+            width: min(420px, parent.width - 32px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Tokens.bg-surface;
+            border-color: Tokens.border-strong;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Image {
+                        source: (1px / 1phx) <= 1.25
+                            ? @image-url("../../../assets/icons/sentinel-48.png")
+                            : @image-url("../../../assets/icons/sentinel-96.png");
+                        width: 48px;
+                        height: 48px;
+                        image-fit: contain;
+                        image-rendering: smooth;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    VerticalLayout {
+                        spacing: 2px;
+                        alignment: center;
+                        Text {
+                            text: "Sentinel " + root.app-version;
+                            font-size: Tokens.font-heading;
+                            font-weight: 700;
+                            color: Tokens.text-primary;
+                        }
+                        Text {
+                            text: "DoD CAC & PIV Smart Card Manager for Linux";
+                            font-size: Tokens.font-caption;
+                            color: Tokens.text-secondary;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Copyright 2026 CodeFXR. Licensed under the Apache License, Version 2.0. Unofficial open-source software; not affiliated with or endorsed by the U.S. DoD or DISA.";
+                    font-size: Tokens.font-caption;
+                    color: Tokens.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 112px;
+                    border-radius: Tokens.radius-sm;
+                    border-width: 1px;
+                    border-color: Tokens.border-subtle;
+                    background: Palette.background;
+
+                    AboutSlint {
+                        width: 100%;
+                        height: 100%;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    ActionButton {
+                        label: "Close";
+                        variant: "primary";
+                        height: 32px;
+                        min-width: 80px;
+                        clicked => { root.about-open = false; }
                     }
                 }
             }

@@ -2,7 +2,7 @@ Name:           sentinel-dod-pki
 Version:        2026.12.29
 Release:        1%{?dist}
 Summary:        DoD PKI Root and Intermediate CA trust bundle for Sentinel
-License:        AGPL-3.0-only
+License:        Apache-2.0
 URL:            https://github.com/CodeFXR/Sentinel
 Source0:        sentinel-dod-pki-%{version}.tar.gz
 BuildArch:      noarch
@@ -27,7 +27,7 @@ install -m 0644 pki/dod/roots/*.crt %{buildroot}%{_datadir}/sentinel/pki/dod/roo
 install -m 0644 pki/dod/intermediates/*.crt %{buildroot}%{_datadir}/sentinel/pki/dod/intermediates/
 
 %files
-%license LICENSE
+%license LICENSE NOTICE
 %{_datadir}/sentinel/pki/dod/
 
 %changelog

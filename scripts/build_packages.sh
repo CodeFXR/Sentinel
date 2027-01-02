@@ -71,13 +71,13 @@ podman run --rm --security-opt label=disable \
         mkdir -p /tmp/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} /tmp/stage
 
         mkdir -p \"/tmp/stage/sentinel-${PKG_VER}\"
-        cp -a /src/Cargo.toml /src/Cargo.lock /src/crates /src/assets /src/packaging /src/LICENSE /src/README.md \"/tmp/stage/sentinel-${PKG_VER}/\"
+        cp -a /src/Cargo.toml /src/Cargo.lock /src/crates /src/assets /src/packaging /src/LICENSE /src/NOTICE /src/README.md \"/tmp/stage/sentinel-${PKG_VER}/\"
         rm -rf \"/tmp/stage/sentinel-${PKG_VER}/crates/sentinel-gui/target\"
         tar -C /tmp/stage -czf \"/tmp/rpmbuild/SOURCES/sentinel-core-${PKG_VER}.tar.gz\" \"sentinel-${PKG_VER}\"
         cp \"/tmp/rpmbuild/SOURCES/sentinel-core-${PKG_VER}.tar.gz\" \"/tmp/rpmbuild/SOURCES/sentinel-${PKG_VER}.tar.gz\"
 
         mkdir -p \"/tmp/stage/sentinel-dod-pki-${PKI_VER}\"
-        cp -a /src/pki /src/LICENSE \"/tmp/stage/sentinel-dod-pki-${PKI_VER}/\"
+        cp -a /src/pki /src/LICENSE /src/NOTICE \"/tmp/stage/sentinel-dod-pki-${PKI_VER}/\"
         tar -C /tmp/stage -czf \"/tmp/rpmbuild/SOURCES/sentinel-dod-pki-${PKI_VER}.tar.gz\" \"sentinel-dod-pki-${PKI_VER}\"
 
         sed \"s/^Version:.*/Version:        ${PKG_VER}/\" /src/packaging/rpm/sentinel-core.spec > /tmp/rpmbuild/SPECS/sentinel-core.spec

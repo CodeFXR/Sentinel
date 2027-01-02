@@ -11,8 +11,11 @@ fail() {
     exit 1
 }
 
-echo "[1/6] Checking AGPL-3.0 LICENSE presence..."
-grep -q "GNU AFFERO GENERAL PUBLIC LICENSE" LICENSE || fail "LICENSE is not AGPL-3.0"
+echo "[1/6] Checking Apache-2.0 LICENSE and NOTICE attribution presence..."
+grep -q "Apache License" LICENSE || fail "LICENSE is not Apache-2.0"
+grep -q "Version 2.0, January 2004" LICENSE || fail "LICENSE is missing Apache 2.0 version header"
+[ -f NOTICE ] || fail "Missing NOTICE file"
+grep -q "LicenseRef-Slint-Royalty-free-2.0" NOTICE || fail "NOTICE is missing Slint Royalty-free 2.0 attribution"
 
 echo "[2/6] Checking zero Python / PyO3 files in tracked workspace..."
 if find crates packaging scripts -type f \( -name '*.py' -o -name '*.pyc' \) | grep -q .; then
