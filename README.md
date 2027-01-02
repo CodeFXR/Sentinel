@@ -114,6 +114,7 @@ Open **Sentinel** from your application menu or run `sentinel-gui` to inspect yo
 ## Limitations and rollback
 
 - Per-action CAC PIN prompts apply when connections are routed through Sentinel's SSH agent at timeout `0` and remote `sudo` keeps `timestamp_timeout=0`. The agent uses a single global timeout setting; when that timeout is raised above `0`, cached PINs are isolated per verified OpenSSH `session-bind@openssh.com` hostkey and forwarding state, while unbound callers always prompt.
+- Sentinel unconditionally refuses SSH agent protocol `LOCK`, `UNLOCK`, and `REMOVE_ALL` commands (`ssh-add -x/-X/-D`) by design because forwarded remote hosts share the agent socket and could otherwise lock or clear it. Use the Sentinel app (`Lock Agent Now`), card removal, or agent restart to clear cached PINs locally.
 - Zero-click GDM smart card auto-detection applies to RHEL and Fedora local optional configurations. AD and IdM hosts use GDM switchable authentication where supported by the desktop shell.
 - Lock-on-removal is opt-in and verified on GNOME desktop sessions (`gsettings` + `loginctl lock-session`).
 - Browser NSS setup applies to native Firefox and Chromium-family profiles. Snap and Flatpak Firefox sandboxes cannot load host PKCS#11 modules directly.
