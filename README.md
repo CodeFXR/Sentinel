@@ -8,7 +8,7 @@
   <p>
     <img src="https://img.shields.io/badge/Rust-1.85%2B-00ADD8?style=flat-square" alt="Rust 1.85+" />
     <img src="https://img.shields.io/badge/License-Apache--2.0-00ADD8?style=flat-square" alt="Apache-2.0 License" />
-    <img src="https://img.shields.io/badge/Pre--Release-v0.1.0--rc.1-00ADD8?style=flat-square" alt="v0.1.0-rc.1" />
+    <img src="https://img.shields.io/badge/Pre--Release-v0.1.0--rc.2-00ADD8?style=flat-square" alt="v0.1.0-rc.2" />
   </p>
 
   <p>

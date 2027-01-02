@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sentinel
-Version:        0.1.0~rc.1
+Version:        0.1.0~rc.2
 Release:        1%{?dist}
 Summary:        Native desktop DoD CAC and smart card manager for Linux workstations
 License:        Apache-2.0
@@ -63,5 +63,8 @@ done
 %{_datadir}/icons/hicolor/256x256/apps/sentinel-gui.png
 
 %changelog
+* Fri Jan 01 2027 CodeFXR <support@codefxr.com> - 0.1.0~rc.2-1
+- Hardened rc.2 pre-release: Apache-2.0 license with NOTICE and AboutSlint dialog, hard GUI runtime deps including mesa-libEGL, masked EDIPI/GUID display, and updated zbus/zvariant advisories
+
 * Thu Dec 31 2026 CodeFXR <support@codefxr.com> - 0.1.0~rc.1-1
 - Initial native Slint desktop workstation package for Sentinel pre-release

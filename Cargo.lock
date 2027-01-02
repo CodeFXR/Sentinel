@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-cli"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "sentinel-core",
  "serde",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-core"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "flate2",
  "libc",

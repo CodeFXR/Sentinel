@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sentinel-core
-Version:        0.1.0~rc.1
+Version:        0.1.0~rc.2
 Release:        1%{?dist}
 Summary:        Headless DoD CAC/PIV authentication, trust, and diagnostics engine for Linux
 License:        Apache-2.0
@@ -57,6 +57,9 @@ install -d -m 0755 %{buildroot}%{_sysconfdir}/sentinel
 %dir %attr(0755, root, root) %{_sysconfdir}/sentinel
 
 %changelog
+* Fri Jan 01 2027 CodeFXR <support@codefxr.com> - 0.1.0~rc.2-1
+- Hardened rc.2 pre-release: Apache-2.0 license with NOTICE, verified session-bind PIN cache scoping, unconditional refusal of protocol LOCK/UNLOCK/REMOVE_ALL, control-socket policy ceiling, lockout interlocks, compile-time DoD root pinning, DoD ID intermediate scoping, CRL anti-replay, and timestamp_timeout=0 remote-sudo default
+
 * Thu Dec 31 2026 CodeFXR <support@codefxr.com> - 0.1.0~rc.1-1
 - First pre-release: DoD PKI lifecycle, PC/SC card/PIN tools, Zero Trust PKCS#11 SSH agent, pam_rssh and pam_ssh_agent_auth remote sudo, SSSD/PAM/GDM auto-detection, Cockpit CAC, Polkit PC/SC, and Dread Ledger audit chain
 
