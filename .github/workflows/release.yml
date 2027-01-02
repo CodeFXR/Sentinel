@@ -158,7 +158,7 @@ jobs:
             dist/sentinel-core-*.rpm \
             dist/sentinel-[0-9]*.rpm >/dev/null
           test -x /usr/bin/sentinel-gui
-          LDD_GUI="$(ldd /usr/bin/sentinel-gui)"
+          LDD_GUI="$(ldd /usr/bin/sentinel-gui 2>&1)"
           echo "${LDD_GUI}"
           if echo "${LDD_GUI}" | grep -q "not found"; then
             echo "ERROR: missing shared library in installed /usr/bin/sentinel-gui" >&2
@@ -226,7 +226,7 @@ jobs:
             ./dist/sentinel-core_*.deb \
             ./dist/sentinel_*.deb >/dev/null
           test -x /usr/bin/sentinel-gui
-          LDD_GUI="$(ldd /usr/bin/sentinel-gui)"
+          LDD_GUI="$(ldd /usr/bin/sentinel-gui 2>&1)"
           echo "${LDD_GUI}"
           if echo "${LDD_GUI}" | grep -q "not found"; then
             echo "ERROR: missing shared library in installed /usr/bin/sentinel-gui" >&2

@@ -15,7 +15,7 @@ env:
 jobs:
   verify:
     name: Rust Lint, Test, Lockfile Sync, and Boundary Gates
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -93,7 +93,7 @@ jobs:
 
   verify-gui:
     name: Desktop GUI Lint and Release Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -119,7 +119,7 @@ jobs:
         run: |
           cargo build --release --locked
           ls -lh target/release/sentinel-gui
-          LDD_OUT="$(ldd target/release/sentinel-gui)"
+          LDD_OUT="$(ldd target/release/sentinel-gui 2>&1)"
           echo "${LDD_OUT}"
           if echo "${LDD_OUT}" | grep -q "not found"; then
             echo "ERROR: missing shared library in sentinel-gui" >&2
@@ -173,7 +173,7 @@ jobs:
           test -x /usr/bin/sentinel-gui
           test -f /usr/share/applications/sentinel-gui.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/sentinel-gui.png
-          LDD_GUI="$(ldd /usr/bin/sentinel-gui)"
+          LDD_GUI="$(ldd /usr/bin/sentinel-gui 2>&1)"
           echo "${LDD_GUI}"
           if echo "${LDD_GUI}" | grep -q "not found"; then
             echo "ERROR: missing shared library in installed /usr/bin/sentinel-gui" >&2
@@ -242,7 +242,7 @@ jobs:
           test -x /usr/bin/sentinel-gui
           test -f /usr/share/applications/sentinel-gui.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/sentinel-gui.png
-          LDD_GUI="$(ldd /usr/bin/sentinel-gui)"
+          LDD_GUI="$(ldd /usr/bin/sentinel-gui 2>&1)"
           echo "${LDD_GUI}"
           if echo "${LDD_GUI}" | grep -q "not found"; then
             echo "ERROR: missing shared library in installed /usr/bin/sentinel-gui" >&2
