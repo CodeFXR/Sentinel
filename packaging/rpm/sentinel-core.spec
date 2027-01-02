@@ -14,6 +14,7 @@ BuildRequires:  rust >= 1.85
 # Strictly headless runtime dependencies: zero GTK, Slint, X11, Wayland, or Polkit deps.
 Requires:       glibc
 Requires:       openssl
+# PC/SC, OpenSC, and SSSD stay Recommends so headless servers using only SSH authorized_keys, remote-sudo, or trust commands stay minimal.
 Recommends:     sentinel-dod-pki
 Recommends:     pcsc-lite
 Recommends:     pcsc-lite-libs

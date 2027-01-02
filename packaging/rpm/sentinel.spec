@@ -18,7 +18,9 @@ Requires:       libxkbcommon
 Requires:       fontconfig
 Requires:       libwayland-client
 Requires:       libX11
-Recommends:     mesa-libEGL
+# Hard-require EGL so Slint's primary FemtoVG renderer works even when weak deps are disabled (software renderer remains fallback).
+Requires:       mesa-libEGL
+# pinentry and nss-tools stay Recommends: GUI has a built-in fallback PIN dialog, and browser NSS setup is optional.
 Recommends:     pinentry-gnome3
 Recommends:     nss-tools
 

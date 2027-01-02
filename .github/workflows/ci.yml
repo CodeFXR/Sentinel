@@ -119,7 +119,12 @@ jobs:
         run: |
           cargo build --release --locked
           ls -lh target/release/sentinel-gui
-          ldd target/release/sentinel-gui
+          LDD_OUT="$(ldd target/release/sentinel-gui)"
+          echo "${LDD_OUT}"
+          if echo "${LDD_OUT}" | grep -q "not found"; then
+            echo "ERROR: missing shared library in sentinel-gui" >&2
+            exit 1
+          fi
 
       - name: Upload Ubuntu GUI binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -168,7 +173,12 @@ jobs:
           test -x /usr/bin/sentinel-gui
           test -f /usr/share/applications/sentinel-gui.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/sentinel-gui.png
-          ldd /usr/bin/sentinel-gui
+          LDD_GUI="$(ldd /usr/bin/sentinel-gui)"
+          echo "${LDD_GUI}"
+          if echo "${LDD_GUI}" | grep -q "not found"; then
+            echo "ERROR: missing shared library in installed /usr/bin/sentinel-gui" >&2
+            exit 1
+          fi
           /usr/bin/sentinel --version
           ./scripts/vm_smoke_test.sh /usr/bin/sentinel /usr/share/sentinel/pki
 
@@ -232,6 +242,11 @@ jobs:
           test -x /usr/bin/sentinel-gui
           test -f /usr/share/applications/sentinel-gui.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/sentinel-gui.png
-          ldd /usr/bin/sentinel-gui
+          LDD_GUI="$(ldd /usr/bin/sentinel-gui)"
+          echo "${LDD_GUI}"
+          if echo "${LDD_GUI}" | grep -q "not found"; then
+            echo "ERROR: missing shared library in installed /usr/bin/sentinel-gui" >&2
+            exit 1
+          fi
           /usr/bin/sentinel --version
           ./scripts/vm_smoke_test.sh /usr/bin/sentinel /usr/share/sentinel/pki

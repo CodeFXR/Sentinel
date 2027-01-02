@@ -158,6 +158,12 @@ jobs:
             dist/sentinel-core-*.rpm \
             dist/sentinel-[0-9]*.rpm >/dev/null
           test -x /usr/bin/sentinel-gui
+          LDD_GUI="$(ldd /usr/bin/sentinel-gui)"
+          echo "${LDD_GUI}"
+          if echo "${LDD_GUI}" | grep -q "not found"; then
+            echo "ERROR: missing shared library in installed /usr/bin/sentinel-gui" >&2
+            exit 1
+          fi
           ./scripts/vm_smoke_test.sh /usr/bin/sentinel /usr/share/sentinel/pki
 
           # Pin artifact handoff digest build-rpms -> package-debs-and-verify.
@@ -220,6 +226,12 @@ jobs:
             ./dist/sentinel-core_*.deb \
             ./dist/sentinel_*.deb >/dev/null
           test -x /usr/bin/sentinel-gui
+          LDD_GUI="$(ldd /usr/bin/sentinel-gui)"
+          echo "${LDD_GUI}"
+          if echo "${LDD_GUI}" | grep -q "not found"; then
+            echo "ERROR: missing shared library in installed /usr/bin/sentinel-gui" >&2
+            exit 1
+          fi
           ./scripts/vm_smoke_test.sh /usr/bin/sentinel /usr/share/sentinel/pki
 
           tar -C dist -czf "dist/sentinel-core-${SEMVER}-linux-amd64.tar.gz" sentinel

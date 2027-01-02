@@ -37,7 +37,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x509_parser::prelude::*;
@@ -61,6 +61,7 @@ const SSH_AGENT_RSA_SHA2_512: u32 = 0x04;
 const MAX_AGENT_MSG_LEN: usize = 256 * 1024;
 const AGENT_FRAME_DEADLINE: Duration = Duration::from_secs(10);
 const PIN_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FAILED_UNLOCK_ATTEMPTS: u32 = 5;
 
 // PKCS#11 v2.40 constants (LP64 Linux C ABI).
 type CkByte = u8;
@@ -1270,6 +1271,7 @@ pub fn start_zero_trust_agent(
     let lock_epoch = Arc::new(AtomicU64::new(1));
     let cached_pins = Arc::new(Mutex::new(ScopedPinCache::default()));
     let lock_passphrase_hash: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let failed_unlock_attempts = Arc::new(AtomicU32::new(0));
     let identities_removed = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
 
@@ -1278,6 +1280,7 @@ pub fn start_zero_trust_agent(
     let epoch_t = Arc::clone(&lock_epoch);
     let cache_t = Arc::clone(&cached_pins);
     let lock_hash_t = Arc::clone(&lock_passphrase_hash);
+    let failed_unlocks_t = Arc::clone(&failed_unlock_attempts);
     let removed_t = Arc::clone(&identities_removed);
     let sock_for_thread = config.socket_path.clone();
 
@@ -1343,6 +1346,7 @@ pub fn start_zero_trust_agent(
                         let epoch_c = Arc::clone(&epoch_t);
                         let cache_c = Arc::clone(&cache_t);
                         let lock_hash_c = Arc::clone(&lock_hash_t);
+                        let failed_unlocks_c = Arc::clone(&failed_unlocks_t);
                         let removed_c = Arc::clone(&removed_t);
                         let audit_c = audit.clone();
                         let sock_c = sock_for_thread.clone();
@@ -1367,6 +1371,7 @@ pub fn start_zero_trust_agent(
                                     &epoch_c,
                                     &cache_c,
                                     &lock_hash_c,
+                                    &failed_unlocks_c,
                                     &removed_c,
                                     &audit_c,
                                     &sock_c,
@@ -2080,6 +2085,7 @@ fn handle_agent_connection(
     lock_epoch: &Arc<AtomicU64>,
     cached_pins: &Arc<Mutex<ScopedPinCache>>,
     lock_passphrase_hash: &Arc<Mutex<Option<[u8; 32]>>>,
+    failed_unlock_attempts: &Arc<AtomicU32>,
     identities_removed: &Arc<AtomicBool>,
     audit: &AuditSink,
     socket_path: &Path,
@@ -2088,7 +2094,6 @@ fn handle_agent_connection(
     let mut verified_bind: Option<VerifiedSessionBind> = None;
     let mut saw_sign_request = false;
     let mut seen_session_ids: Vec<Vec<u8>> = Vec::new();
-    let mut failed_unlocks = 0u32;
 
     while !stop.load(Ordering::SeqCst) {
         let Ok((msg_type, mut payload)) =
@@ -2104,10 +2109,18 @@ fn handle_agent_connection(
             .lock()
             .map(|g| g.is_some())
             .unwrap_or(true);
-        let conn_is_forwarded = verified_bind
+        // Default-deny authority check for agent-mutating RFC 9987 control messages
+        // (LOCK, UNLOCK, REMOVE_ALL_IDENTITIES): unbound connections (including forwarded
+        // SSH clients that skip session-bind@openssh.com) never inherit local trust.
+        let conn_is_verified_direct = verified_bind
             .as_ref()
-            .map(|b| b.is_forwarding)
+            .map(|b| !b.is_forwarding)
             .unwrap_or(false);
+        let bind_state_label = match verified_bind.as_ref() {
+            None => "unbound",
+            Some(b) if b.is_forwarding => "forwarded",
+            Some(_) => "verified_direct",
+        };
 
         let reply = match msg_type {
             SSH_AGENTC_REQUEST_IDENTITIES => {
@@ -2233,13 +2246,15 @@ fn handle_agent_connection(
                 }
             }
             SSH_AGENTC_LOCK => {
-                let res = if is_locked || conn_is_forwarded {
-                    if conn_is_forwarded {
+                let res = if !conn_is_verified_direct || is_locked {
+                    if !conn_is_verified_direct {
                         audit.record_outcome_safe(
                             "agent.lock",
                             AuditPhase::Denied,
                             &socket_path.to_string_lossy(),
-                            &format!("denied SSH_AGENTC_LOCK from forwarded session (peer_pid={peer_pid})"),
+                            &format!(
+                                "denied SSH_AGENTC_LOCK from {bind_state_label} session (peer_pid={peer_pid})"
+                            ),
                         );
                     }
                     vec![SSH_AGENT_FAILURE]
@@ -2248,20 +2263,35 @@ fn handle_agent_connection(
                     let pass_res = read_ssh_string(&payload, &mut pos);
                     match pass_res.and_then(sha256_bytes) {
                         Ok(hash) => {
-                            lock_epoch.fetch_add(1, Ordering::SeqCst);
-                            if let Ok(mut guard) = cached_pins.lock() {
-                                guard.clear_all();
+                            let newly_locked = lock_passphrase_hash
+                                .lock()
+                                .map(|mut lg| {
+                                    if lg.is_some() {
+                                        false
+                                    } else {
+                                        *lg = Some(hash);
+                                        true
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if newly_locked {
+                                lock_epoch.fetch_add(1, Ordering::SeqCst);
+                                if let Ok(mut guard) = cached_pins.lock() {
+                                    guard.clear_all();
+                                }
+                                failed_unlock_attempts.store(0, Ordering::SeqCst);
+                                audit.record_outcome_safe(
+                                    "agent.lock",
+                                    AuditPhase::Completed,
+                                    &socket_path.to_string_lossy(),
+                                    &format!(
+                                        "peer_pid={peer_pid} locked agent via SSH_AGENTC_LOCK"
+                                    ),
+                                );
+                                vec![SSH_AGENT_SUCCESS]
+                            } else {
+                                vec![SSH_AGENT_FAILURE]
                             }
-                            if let Ok(mut lg) = lock_passphrase_hash.lock() {
-                                *lg = Some(hash);
-                            }
-                            audit.record_outcome_safe(
-                                "agent.lock",
-                                AuditPhase::Completed,
-                                &socket_path.to_string_lossy(),
-                                &format!("peer_pid={peer_pid} locked agent via SSH_AGENTC_LOCK"),
-                            );
-                            vec![SSH_AGENT_SUCCESS]
                         }
                         Err(_) => vec![SSH_AGENT_FAILURE],
                     }
@@ -2270,13 +2300,14 @@ fn handle_agent_connection(
                 res
             }
             SSH_AGENTC_UNLOCK => {
-                let res = if conn_is_forwarded || failed_unlocks >= 5 {
+                let prior_fails = failed_unlock_attempts.load(Ordering::SeqCst);
+                let res = if !conn_is_verified_direct || prior_fails >= MAX_FAILED_UNLOCK_ATTEMPTS {
                     audit.record_outcome_safe(
                         "agent.unlock",
                         AuditPhase::Denied,
                         &socket_path.to_string_lossy(),
                         &format!(
-                            "denied SSH_AGENTC_UNLOCK (forwarded={conn_is_forwarded}, failed_unlocks={failed_unlocks}, peer_pid={peer_pid})"
+                            "denied SSH_AGENTC_UNLOCK (session={bind_state_label}, failed_unlocks={prior_fails}, peer_pid={peer_pid})"
                         ),
                     );
                     vec![SSH_AGENT_FAILURE]
@@ -2298,7 +2329,7 @@ fn handle_agent_connection(
                                 })
                                 .unwrap_or(false);
                             if unlocked {
-                                failed_unlocks = 0;
+                                failed_unlock_attempts.store(0, Ordering::SeqCst);
                                 // Note (Codex #2): unlock NEVER clears `identities_removed`;
                                 // card re-insertion or explicit `restore_identities` restores them.
                                 audit.record_outcome_safe(
@@ -2311,14 +2342,16 @@ fn handle_agent_connection(
                                 );
                                 vec![SSH_AGENT_SUCCESS]
                             } else {
-                                failed_unlocks = failed_unlocks.saturating_add(1);
+                                let attempts = failed_unlock_attempts
+                                    .fetch_add(1, Ordering::SeqCst)
+                                    .saturating_add(1);
                                 std::thread::sleep(Duration::from_millis(250));
                                 audit.record_outcome_safe(
                                     "agent.unlock",
                                     AuditPhase::Denied,
                                     &socket_path.to_string_lossy(),
                                     &format!(
-                                        "peer_pid={peer_pid} failed SSH_AGENTC_UNLOCK attempt #{failed_unlocks}"
+                                        "peer_pid={peer_pid} failed SSH_AGENTC_UNLOCK attempt #{attempts}"
                                     ),
                                 );
                                 vec![SSH_AGENT_FAILURE]
@@ -2331,14 +2364,14 @@ fn handle_agent_connection(
                 res
             }
             SSH_AGENTC_REMOVE_ALL_IDENTITIES => {
-                if is_locked || conn_is_forwarded {
-                    if conn_is_forwarded {
+                if !conn_is_verified_direct || is_locked {
+                    if !conn_is_verified_direct {
                         audit.record_outcome_safe(
                             "agent.remove_all",
                             AuditPhase::Denied,
                             &socket_path.to_string_lossy(),
                             &format!(
-                                "denied SSH_AGENTC_REMOVE_ALL_IDENTITIES from forwarded session (peer_pid={peer_pid})"
+                                "denied SSH_AGENTC_REMOVE_ALL_IDENTITIES from {bind_state_label} session (peer_pid={peer_pid})"
                             ),
                         );
                     }
@@ -4208,6 +4241,7 @@ mod tests {
         let epoch = Arc::new(AtomicU64::new(1));
         let cache = Arc::new(Mutex::new(ScopedPinCache::default()));
         let lock_hash = Arc::new(Mutex::new(None));
+        let failed_unlocks = Arc::new(AtomicU32::new(0));
         let removed = Arc::new(AtomicBool::new(false));
         let sock_path = tmp.path().join("bind.sock");
 
@@ -4227,7 +4261,7 @@ mod tests {
 
         // Connection 1: valid session-bind -> SSH_AGENT_SUCCESS, 2 signs -> 1 prompt!
         let (mut c1, s1) = UnixStream::pair().unwrap();
-        let (st1, sg1, pr1, tm1, ep1, ca1, lk1, rm1, au1, sp1) = (
+        let (st1, sg1, pr1, tm1, ep1, ca1, lk1, fu1, rm1, au1, sp1) = (
             Arc::clone(&stop),
             Arc::clone(&signer),
             Arc::clone(&pin_prompt),
@@ -4235,6 +4269,7 @@ mod tests {
             Arc::clone(&epoch),
             Arc::clone(&cache),
             Arc::clone(&lock_hash),
+            Arc::clone(&failed_unlocks),
             Arc::clone(&removed),
             audit.clone(),
             sock_path.clone(),
@@ -4251,6 +4286,7 @@ mod tests {
                 &ep1,
                 &ca1,
                 &lk1,
+                &fu1,
                 &rm1,
                 &au1,
                 &sp1,
@@ -4286,7 +4322,7 @@ mod tests {
         write_ssh_string(&mut direct_ext, &sig_blob);
         direct_ext.push(0u8);
         let (mut c1b, s1b) = UnixStream::pair().unwrap();
-        let (st1b, sg1b, pr1b, tm1b, ep1b, ca1b, lk1b, rm1b, au1b, sp1b) = (
+        let (st1b, sg1b, pr1b, tm1b, ep1b, ca1b, lk1b, fu1b, rm1b, au1b, sp1b) = (
             Arc::clone(&stop),
             Arc::clone(&signer),
             Arc::clone(&pin_prompt),
@@ -4294,6 +4330,7 @@ mod tests {
             Arc::clone(&epoch),
             Arc::clone(&cache),
             Arc::clone(&lock_hash),
+            Arc::clone(&failed_unlocks),
             Arc::clone(&removed),
             audit.clone(),
             sock_path.clone(),
@@ -4310,6 +4347,7 @@ mod tests {
                 &ep1b,
                 &ca1b,
                 &lk1b,
+                &fu1b,
                 &rm1b,
                 &au1b,
                 &sp1b,
@@ -4323,9 +4361,10 @@ mod tests {
         drop(c1b);
         let _ = j1b.join();
 
-        // Connection 2: forged session-bind -> EXTENSION_FAILURE, sign MUST prompt again (no cache hit)!
+        // Connection 2: forged session-bind -> EXTENSION_FAILURE (remains unbound);
+        // LOCK/REMOVE_ALL MUST be denied (default-deny), and sign MUST prompt again (no cache hit)!
         let (mut c2, s2) = UnixStream::pair().unwrap();
-        let (st2, sg2, pr2, tm2, ep2, ca2, lk2, rm2, au2, sp2) = (
+        let (st2, sg2, pr2, tm2, ep2, ca2, lk2, fu2, rm2, au2, sp2) = (
             Arc::clone(&stop),
             Arc::clone(&signer),
             Arc::clone(&pin_prompt),
@@ -4333,6 +4372,7 @@ mod tests {
             Arc::clone(&epoch),
             Arc::clone(&cache),
             Arc::clone(&lock_hash),
+            Arc::clone(&failed_unlocks),
             Arc::clone(&removed),
             audit.clone(),
             sock_path.clone(),
@@ -4349,6 +4389,7 @@ mod tests {
                 &ep2,
                 &ca2,
                 &lk2,
+                &fu2,
                 &rm2,
                 &au2,
                 &sp2,
@@ -4359,6 +4400,11 @@ mod tests {
         assert_eq!(
             send_recv(&mut c2, &forged_ext_msg),
             vec![SSH_AGENT_EXTENSION_FAILURE]
+        );
+        assert_eq!(send_recv(&mut c2, &fwd_lock), vec![SSH_AGENT_FAILURE]);
+        assert_eq!(
+            send_recv(&mut c2, &[SSH_AGENTC_REMOVE_ALL_IDENTITIES]),
+            vec![SSH_AGENT_FAILURE]
         );
         assert_eq!(send_recv(&mut c2, &sign_req)[0], SSH_AGENT_SIGN_RESPONSE);
         assert_eq!(prompts.load(Ordering::SeqCst), 3);
@@ -4528,37 +4574,104 @@ mod tests {
         let epoch = Arc::new(AtomicU64::new(1));
         let cache = Arc::new(Mutex::new(ScopedPinCache::default()));
         let lock_hash = Arc::new(Mutex::new(None));
+        let failed_unlocks = Arc::new(AtomicU32::new(0));
         let removed = Arc::new(AtomicBool::new(false));
         let sock_path = tmp.path().join("agent.sock");
 
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let s_stop = Arc::clone(&stop);
-        let s_signer = Arc::clone(&signer);
-        let s_timeout = Arc::clone(&timeout);
-        let s_epoch = Arc::clone(&epoch);
-        let s_cache = Arc::clone(&cache);
-        let s_lock = Arc::clone(&lock_hash);
-        let s_rem = Arc::clone(&removed);
-        let s_audit = audit.clone();
-        let s_path = sock_path.clone();
+        // Build a real Ed25519 keypair + signed session-bind payloads (direct & forwarded)
+        // so we prove all 3 wire shapes: unbound, bound-forwarded, and verified non-forwarding.
+        let openssl = resolve_system_binary(&["/usr/bin/openssl", "/bin/openssl"])
+            .expect("openssl required for verified session-bind protocol test");
+        let priv_pem = tmp.path().join("proto_ed25519.pem");
+        let pub_der = tmp.path().join("proto_ed25519.pub.der");
+        let sig_bin = tmp.path().join("proto_ed25519.sig");
+        let msg_bin = tmp.path().join("proto_session_id.bin");
+        let session_id = b"0123456789abcdef0123456789abcdef";
+        fs::write(&msg_bin, session_id).unwrap();
+        assert!(
+            sanitized_system_command(&openssl)
+                .args(["genpkey", "-algorithm", "ED25519", "-out"])
+                .arg(&priv_pem)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            sanitized_system_command(&openssl)
+                .args(["pkey", "-in"])
+                .arg(&priv_pem)
+                .args(["-pubout", "-outform", "DER", "-out"])
+                .arg(&pub_der)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            sanitized_system_command(&openssl)
+                .args(["pkeyutl", "-sign", "-inkey"])
+                .arg(&priv_pem)
+                .args(["-rawin", "-in"])
+                .arg(&msg_bin)
+                .args(["-out"])
+                .arg(&sig_bin)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let pub_der_bytes = fs::read(&pub_der).unwrap();
+        let raw_pub = &pub_der_bytes[pub_der_bytes.len() - 32..];
+        let raw_sig = fs::read(&sig_bin).unwrap();
+        let mut hostkey_blob = Vec::new();
+        write_ssh_string(&mut hostkey_blob, b"ssh-ed25519");
+        write_ssh_string(&mut hostkey_blob, raw_pub);
+        let mut sig_blob = Vec::new();
+        write_ssh_string(&mut sig_blob, b"ssh-ed25519");
+        write_ssh_string(&mut sig_blob, &raw_sig);
+        let make_bind_msg = |is_forwarding: u8| -> Vec<u8> {
+            let mut msg = vec![SSH_AGENTC_EXTENSION];
+            write_ssh_string(&mut msg, b"session-bind@openssh.com");
+            write_ssh_string(&mut msg, &hostkey_blob);
+            write_ssh_string(&mut msg, session_id);
+            write_ssh_string(&mut msg, &sig_blob);
+            msg.push(is_forwarding);
+            msg
+        };
+        let direct_bind_msg = make_bind_msg(0);
+        let forwarded_bind_msg = make_bind_msg(1);
 
-        let jh = std::thread::spawn(move || {
-            handle_agent_connection(
-                server,
-                std::process::id() as i32,
-                &s_stop,
-                s_signer.as_ref(),
-                &pin_prompt,
-                &None,
-                &s_timeout,
-                &s_epoch,
-                &s_cache,
-                &s_lock,
-                &s_rem,
-                &s_audit,
-                &s_path,
-            );
-        });
+        let spawn_conn = || -> (UnixStream, std::thread::JoinHandle<()>) {
+            let (client, server) = UnixStream::pair().unwrap();
+            let s_stop = Arc::clone(&stop);
+            let s_signer = Arc::clone(&signer);
+            let s_prompt = Arc::clone(&pin_prompt);
+            let s_timeout = Arc::clone(&timeout);
+            let s_epoch = Arc::clone(&epoch);
+            let s_cache = Arc::clone(&cache);
+            let s_lock = Arc::clone(&lock_hash);
+            let s_fails = Arc::clone(&failed_unlocks);
+            let s_rem = Arc::clone(&removed);
+            let s_audit = audit.clone();
+            let s_path = sock_path.clone();
+            let jh = std::thread::spawn(move || {
+                handle_agent_connection(
+                    server,
+                    std::process::id() as i32,
+                    &s_stop,
+                    s_signer.as_ref(),
+                    &s_prompt,
+                    &None,
+                    &s_timeout,
+                    &s_epoch,
+                    &s_cache,
+                    &s_lock,
+                    &s_fails,
+                    &s_rem,
+                    &s_audit,
+                    &s_path,
+                );
+            });
+            (client, jh)
+        };
 
         let send_recv = |c: &mut UnixStream, body: &[u8]| -> Vec<u8> {
             write_agent_message(c, body).unwrap();
@@ -4570,79 +4683,192 @@ mod tests {
             out
         };
 
-        // 1. Legacy SHA-1 ssh-rsa (flags = 0) MUST be refused.
         let mut sha1_req = vec![SSH_AGENTC_SIGN_REQUEST];
         write_ssh_string(&mut sha1_req, b"mock-rsa-keyblob");
         write_ssh_string(&mut sha1_req, b"challenge");
         sha1_req.extend_from_slice(&0u32.to_be_bytes());
-        assert_eq!(send_recv(&mut client, &sha1_req), vec![SSH_AGENT_FAILURE]);
 
-        // 2. Unbound peer with timeout=60s MUST prompt EVERY time (zero cache reuse!).
         let mut sha2_req = vec![SSH_AGENTC_SIGN_REQUEST];
         write_ssh_string(&mut sha2_req, b"mock-rsa-keyblob");
         write_ssh_string(&mut sha2_req, b"challenge");
         sha2_req.extend_from_slice(&SSH_AGENT_RSA_SHA2_256.to_be_bytes());
+
+        let mut lock_req = vec![SSH_AGENTC_LOCK];
+        write_ssh_string(&mut lock_req, b"secret-lock");
+        let mut bad_unlock = vec![SSH_AGENTC_UNLOCK];
+        write_ssh_string(&mut bad_unlock, b"wrong");
+        let mut good_unlock = vec![SSH_AGENTC_UNLOCK];
+        write_ssh_string(&mut good_unlock, b"secret-lock");
+
+        // 1. Unbound connection:
+        //    - Legacy SHA-1 ssh-rsa (flags = 0) MUST be refused.
+        //    - LOCK and REMOVE_ALL MUST be denied (default-deny: unbound never inherits local trust!).
+        //    - Identities remain intact and signing still works (prompting every time, zero cache).
+        let (mut unbound_client, jh_unbound) = spawn_conn();
         assert_eq!(
-            send_recv(&mut client, &sha2_req)[0],
+            send_recv(&mut unbound_client, &sha1_req),
+            vec![SSH_AGENT_FAILURE]
+        );
+        assert_eq!(
+            send_recv(&mut unbound_client, &lock_req),
+            vec![SSH_AGENT_FAILURE]
+        );
+        assert_eq!(
+            send_recv(&mut unbound_client, &[SSH_AGENTC_REMOVE_ALL_IDENTITIES]),
+            vec![SSH_AGENT_FAILURE]
+        );
+        assert_eq!(
+            send_recv(&mut unbound_client, &good_unlock),
+            vec![SSH_AGENT_FAILURE]
+        );
+        let id_still_intact = send_recv(&mut unbound_client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(id_still_intact[0], SSH_AGENT_IDENTITIES_ANSWER);
+        assert_eq!(id_still_intact[4], 1);
+        assert_eq!(
+            send_recv(&mut unbound_client, &sha2_req)[0],
             SSH_AGENT_SIGN_RESPONSE
         );
         assert_eq!(
-            send_recv(&mut client, &sha2_req)[0],
+            send_recv(&mut unbound_client, &sha2_req)[0],
             SSH_AGENT_SIGN_RESPONSE
         );
         assert_eq!(prompt_calls.load(Ordering::SeqCst), 2);
         assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 2);
+        drop(unbound_client);
+        let _ = jh_unbound.join();
 
-        // 3. SSH_AGENTC_LOCK suspends identities + signing until matching SSH_AGENTC_UNLOCK.
-        let mut lock_req = vec![SSH_AGENTC_LOCK];
-        write_ssh_string(&mut lock_req, b"secret-lock");
-        assert_eq!(send_recv(&mut client, &lock_req), vec![SSH_AGENT_SUCCESS]);
-        let id_when_locked = send_recv(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        // 2. Verified non-forwarding session-bind connection:
+        //    - SSH_AGENTC_LOCK succeeds and suspends identities + signing.
+        //    - Neither unbound nor bound-forwarded peers can UNLOCK even with the right passphrase.
+        //    - Matching SSH_AGENTC_UNLOCK on verified non-forwarding bind unlocks cleanly.
+        let (mut direct_client, jh_direct) = spawn_conn();
+        assert_eq!(
+            send_recv(&mut direct_client, &direct_bind_msg),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        assert_eq!(
+            send_recv(&mut direct_client, &lock_req),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        let id_when_locked = send_recv(&mut direct_client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
         assert_eq!(
             id_when_locked,
             vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]
         );
-        assert_eq!(send_recv(&mut client, &sha2_req), vec![SSH_AGENT_FAILURE]);
-
-        let mut bad_unlock = vec![SSH_AGENTC_UNLOCK];
-        write_ssh_string(&mut bad_unlock, b"wrong");
-        assert_eq!(send_recv(&mut client, &bad_unlock), vec![SSH_AGENT_FAILURE]);
-
-        let mut good_unlock = vec![SSH_AGENTC_UNLOCK];
-        write_ssh_string(&mut good_unlock, b"secret-lock");
         assert_eq!(
-            send_recv(&mut client, &good_unlock),
-            vec![SSH_AGENT_SUCCESS]
+            send_recv(&mut direct_client, &sha2_req),
+            vec![SSH_AGENT_FAILURE]
         );
 
-        // 4. SSH_AGENTC_REMOVE_ALL_IDENTITIES empties identities and refuses signs.
+        // Unbound peer trying UNLOCK with correct passphrase MUST fail and leave agent locked.
+        let (mut unbound_unlock_client, jh_uu) = spawn_conn();
+        assert_eq!(
+            send_recv(&mut unbound_unlock_client, &good_unlock),
+            vec![SSH_AGENT_FAILURE]
+        );
+        drop(unbound_unlock_client);
+        let _ = jh_uu.join();
+
+        // Bound-forwarded peer trying UNLOCK with correct passphrase MUST fail and leave agent locked
+        // without consuming the failed-unlock attempt budget.
+        let (mut fwd_unlock_client, jh_fu) = spawn_conn();
+        assert_eq!(
+            send_recv(&mut fwd_unlock_client, &forwarded_bind_msg),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        assert_eq!(
+            send_recv(&mut fwd_unlock_client, &good_unlock),
+            vec![SSH_AGENT_FAILURE]
+        );
+        drop(fwd_unlock_client);
+        let _ = jh_fu.join();
+        assert_eq!(failed_unlocks.load(Ordering::SeqCst), 0);
+
+        assert_eq!(
+            send_recv(&mut direct_client, &bad_unlock),
+            vec![SSH_AGENT_FAILURE]
+        );
+        assert_eq!(failed_unlocks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            send_recv(&mut direct_client, &good_unlock),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        assert_eq!(failed_unlocks.load(Ordering::SeqCst), 0);
+
+        // 3. Verified non-forwarding SSH_AGENTC_REMOVE_ALL_IDENTITIES empties identities and refuses signs.
         //    Lock + Unlock MUST NOT restore removed identities (Codex #2)!
         assert_eq!(
-            send_recv(&mut client, &[SSH_AGENTC_REMOVE_ALL_IDENTITIES]),
+            send_recv(&mut direct_client, &[SSH_AGENTC_REMOVE_ALL_IDENTITIES]),
             vec![SSH_AGENT_SUCCESS]
         );
-        let id_after_rm = send_recv(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        let id_after_rm = send_recv(&mut direct_client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
         assert_eq!(id_after_rm, vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]);
-        assert_eq!(send_recv(&mut client, &sha2_req), vec![SSH_AGENT_FAILURE]);
-
-        assert_eq!(send_recv(&mut client, &lock_req), vec![SSH_AGENT_SUCCESS]);
         assert_eq!(
-            send_recv(&mut client, &good_unlock),
+            send_recv(&mut direct_client, &sha2_req),
+            vec![SSH_AGENT_FAILURE]
+        );
+
+        assert_eq!(
+            send_recv(&mut direct_client, &lock_req),
             vec![SSH_AGENT_SUCCESS]
         );
-        let id_after_unlock = send_recv(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(
+            send_recv(&mut direct_client, &good_unlock),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        let id_after_unlock = send_recv(&mut direct_client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
         assert_eq!(
             id_after_unlock,
             vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]
         );
         // Only explicit restore (card re-insertion / control restore) brings identities back.
         removed.store(false, Ordering::SeqCst);
-        let id_restored = send_recv(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
+        let id_restored = send_recv(&mut direct_client, &[SSH_AGENTC_REQUEST_IDENTITIES]);
         assert_eq!(id_restored[0], SSH_AGENT_IDENTITIES_ANSWER);
         assert_eq!(id_restored[4], 1);
 
-        drop(client);
-        let _ = jh.join();
+        // 4. Cross-connection failed-unlock lockout proof: failing 3 attempts on connection A
+        //    and 2 attempts on a fresh connection B hits MAX_FAILED_UNLOCK_ATTEMPTS=5; a 6th
+        //    attempt with the CORRECT passphrase MUST still be denied (reconnect cannot reset).
+        assert_eq!(
+            send_recv(&mut direct_client, &lock_req),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                send_recv(&mut direct_client, &bad_unlock),
+                vec![SSH_AGENT_FAILURE]
+            );
+        }
+        drop(direct_client);
+        let _ = jh_direct.join();
+
+        let (mut direct_client_2, jh_direct_2) = spawn_conn();
+        assert_eq!(
+            send_recv(&mut direct_client_2, &direct_bind_msg),
+            vec![SSH_AGENT_SUCCESS]
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                send_recv(&mut direct_client_2, &bad_unlock),
+                vec![SSH_AGENT_FAILURE]
+            );
+        }
+        assert_eq!(
+            failed_unlocks.load(Ordering::SeqCst),
+            MAX_FAILED_UNLOCK_ATTEMPTS
+        );
+        assert_eq!(
+            send_recv(&mut direct_client_2, &good_unlock),
+            vec![SSH_AGENT_FAILURE]
+        );
+        drop(direct_client_2);
+        let _ = jh_direct_2.join();
+        // Reset lock state before continuing to barrier test.
+        if let Ok(mut lg) = lock_hash.lock() {
+            *lg = None;
+        }
+        failed_unlocks.store(0, Ordering::SeqCst);
 
         // 5. Barrier-synchronized proof (Codex #1): REMOVE_ALL_IDENTITIES while a fresh PIN prompt
         //    is in flight MUST abort signing when the prompt returns!

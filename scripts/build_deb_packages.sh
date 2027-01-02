@@ -72,6 +72,7 @@ install -m 0644 "${REPO_ROOT}/LICENSE" "${CORE_ROOT}/usr/share/doc/sentinel-core
 install -m 0644 "${REPO_ROOT}/NOTICE" "${CORE_ROOT}/usr/share/doc/sentinel-core/NOTICE"
 install -m 0644 "${REPO_ROOT}/README.md" "${CORE_ROOT}/usr/share/doc/sentinel-core/README.md"
 CORE_SIZE="$(du -sk "${CORE_ROOT}/usr" | awk '{print $1}')"
+# PC/SC, OpenSC, and SSSD stay Recommends so headless servers using only SSH authorized_keys, remote-sudo, or trust commands stay minimal.
 cat > "${CORE_ROOT}/DEBIAN/control" <<EOF
 Package: sentinel-core
 Version: ${PKG_VER}-1
@@ -106,14 +107,16 @@ install -m 0644 "${REPO_ROOT}/LICENSE" "${GUI_ROOT}/usr/share/doc/sentinel/copyr
 install -m 0644 "${REPO_ROOT}/NOTICE" "${GUI_ROOT}/usr/share/doc/sentinel/NOTICE"
 install -m 0644 "${REPO_ROOT}/README.md" "${GUI_ROOT}/usr/share/doc/sentinel/README.md"
 GUI_SIZE="$(du -sk "${GUI_ROOT}/usr" | awk '{print $1}')"
+# Hard-require EGL/GL so Slint's primary FemtoVG renderer works even with --no-install-recommends (software renderer remains fallback).
+# pinentry and libnss3-tools stay Recommends: GUI has a built-in fallback PIN dialog, and browser NSS setup is optional.
 cat > "${GUI_ROOT}/DEBIAN/control" <<EOF
 Package: sentinel
 Version: ${PKG_VER}-1
 Architecture: amd64
 Maintainer: CodeFXR <support@codefxr.com>
 Installed-Size: ${GUI_SIZE}
-Depends: sentinel-core (= ${PKG_VER}-1), sentinel-dod-pki, libc6 (>= 2.34), libxkbcommon0, libfontconfig1, libwayland-client0 | libx11-6
-Recommends: libegl1 | libgl1, pinentry-gnome3 | pinentry-qt, libnss3-tools
+Depends: sentinel-core (= ${PKG_VER}-1), sentinel-dod-pki, libc6 (>= 2.34), libxkbcommon0, libfontconfig1, libwayland-client0 | libx11-6, libegl1 | libgl1
+Recommends: pinentry-gnome3 | pinentry-qt, libnss3-tools
 Section: utils
 Priority: optional
 Homepage: https://github.com/CodeFXR/Sentinel
