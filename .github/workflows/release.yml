@@ -374,6 +374,8 @@ jobs:
           sed -i "s|__TAG__|${GITHUB_REF_NAME}|g" /tmp/release-notes.md
 
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
             ${PRERELEASE_FLAG} \
             --title "Sentinel ${GITHUB_REF_NAME}" \
             --notes-file /tmp/release-notes.md \
