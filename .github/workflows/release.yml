@@ -172,7 +172,7 @@ jobs:
           echo "el9_manifest_digest=${EL9_DIGEST}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload RPMs, SBOMs, and portable binaries
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-el9-artifacts
           path: dist/
@@ -245,7 +245,7 @@ jobs:
           echo "sha256sums_digest=${SUMS_DIGEST}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload sealed release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-sealed-bundle
           path: dist/
@@ -305,7 +305,7 @@ jobs:
             dist/SHA256SUMS
 
       - name: Upload signed release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-signed-bundle
           path: dist/
